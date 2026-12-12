@@ -26,10 +26,10 @@ export const TERMINAL_COMMANDS = {
   detectorSahi: 'python detector_engine.py --source 0 --zone "Main Plaza - Gate North" --sahi',
   detectorVideo: 'python detector_engine.py --source ./sample_cctv.mp4 --zone "Concourse B"',
   dashboard: 'streamlit run dashboard.py',
-  telegramEnv: `export DRY_RUN_ALERTS=false
-export TELEGRAM_BOT_TOKEN="123456:ABC-DEF..."
-export TELEGRAM_CHAT_ID="-1001234567890"
-python detector_engine.py --live-telegram`,
+  liveGmail: `export DRY_RUN_ALERTS=false
+export SMTP_SENDER_EMAIL="your.alerts.account@gmail.com"
+export SMTP_APP_PASSWORD="xxxx xxxx xxxx xxxx"
+python detector_engine.py --live-alerts`,
 };
 
 export function getPythonProjectFiles(activeConfig: SystemConfig): PythonProjectFile[] {
@@ -37,15 +37,15 @@ export function getPythonProjectFiles(activeConfig: SystemConfig): PythonProject
     {
       id: 'config.py',
       filename: 'config.py',
-      role: 'Central Configuration & Hardware Detection',
-      summary: 'Apple Silicon MPS auto-detection, camera settings, SAHI slice parameters, and multi-department routing table.',
+      role: 'Central Configuration & Department Gmail Directory',
+      summary: 'Apple Silicon MPS auto-detection, camera settings, SAHI slice parameters, department routing, and Gmail SMTP settings.',
       content: applyConfigToPythonSource(configPyRaw, activeConfig),
     },
     {
       id: 'alert_dispatcher.py',
       filename: 'alert_dispatcher.py',
-      role: 'SQLite Persistence & Multi-Department Router',
-      summary: 'WAL-mode SQLite schema initializer, annotated JPEG evidence saver, Telegram sendPhoto client, and dry-run fallback.',
+      role: 'SQLite Persistence & Gmail / Telegram Alert Router',
+      summary: 'WAL-mode SQLite schema, annotated JPEG snapshot saver, automated Gmail SMTP HTML+JPEG alerts per department, and dry-run fallback.',
       content: alertDispatcherPyRaw,
     },
     {
@@ -59,7 +59,7 @@ export function getPythonProjectFiles(activeConfig: SystemConfig): PythonProject
       id: 'dashboard.py',
       filename: 'dashboard.py',
       role: 'Streamlit Command-Center Web Dashboard',
-      summary: 'Reads incidents.db live, shows 4 KPI metrics, filterable incident table, evidence gallery, auto-refresh, and test video upload.',
+      summary: 'Reads incidents.db live, shows 4 KPI metrics, Gmail dispatch table, evidence gallery, department Gmail directory, and video upload.',
       content: dashboardPyRaw,
     },
   ];

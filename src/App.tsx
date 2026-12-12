@@ -3,6 +3,7 @@ import { Download } from 'lucide-react';
 import {
   computeKpis,
   DEFAULT_CONFIG,
+  resolveDepartmentEmail,
   SEED_INCIDENTS,
   type DepartmentName,
   type IncidentRecord,
@@ -17,8 +18,9 @@ import { TacticalHudViewport } from './components/TacticalHudViewport';
 import { IncidentLedger } from './components/IncidentLedger';
 import { PythonSourceExplorer } from './components/PythonSourceExplorer';
 import { ConfigRoutingView } from './components/ConfigRoutingView';
+import { DemoVideoPlayer } from './components/DemoVideoPlayer';
 
-type ActiveTab = 'command' | 'source' | 'config';
+type ActiveTab = 'command' | 'demo' | 'source' | 'config';
 
 function formatUtcTimestamp(date: Date): string {
   const pad = (n: number) => String(n).padStart(2, '0');
@@ -70,6 +72,12 @@ export default function App() {
 
       setIncidents((prev) => {
         const nextId = prev.length > 0 ? Math.max(...prev.map((i) => i.id)) + 1 : 101;
+        const emailRecipient = resolveDepartmentEmail(payload.department, config.departmentEmails);
+        const emailStatus = !config.emailAlertsEnabled
+          ? 'DISABLED'
+          : config.dryRunAlerts
+            ? 'DRY_RUN'
+            : 'SENT';
         const newRecord: IncidentRecord = {
           id: nextId,
           timestamp: formatUtcTimestamp(now),
@@ -80,6 +88,8 @@ export default function App() {
           snapshotFilename: `${stamp}_${safeZone}_${payload.threatType}.jpg`,
           snapshotDataUrl: payload.snapshotDataUrl,
           dispatchStatus: config.dryRunAlerts ? 'DRY_RUN' : 'SENT',
+          emailRecipient,
+          emailStatus,
           inferenceMode: config.useSahi ? 'SAHI' : 'YOLO',
           device: 'MPS',
         };
@@ -89,7 +99,13 @@ export default function App() {
         now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
       );
     },
-    [config.cameraZone, config.dryRunAlerts, config.useSahi],
+    [
+      config.cameraZone,
+      config.departmentEmails,
+      config.dryRunAlerts,
+      config.emailAlertsEnabled,
+      config.useSahi,
+    ],
   );
 
   const handleDownloadBundle = () => {
@@ -117,6 +133,7 @@ export default function App() {
             {(
               [
                 { id: 'command', label: 'Command Center' },
+                { id: 'demo', label: 'Demo Video' },
                 { id: 'source', label: 'Python Source' },
                 { id: 'config', label: 'Routing & Config' },
               ] as const
@@ -162,6 +179,7 @@ export default function App() {
         {(
           [
             { id: 'command', label: 'Command Center' },
+            { id: 'demo', label: 'Demo Video' },
             { id: 'source', label: 'Python Source' },
             { id: 'config', label: 'Routing & Config' },
           ] as const
@@ -256,6 +274,7 @@ export default function App() {
             />
             <IncidentLedger
               incidents={incidents}
+              senderEmail={config.senderEmail}
               autoRefresh={autoRefresh}
               onToggleAutoRefresh={() => setAutoRefresh((prev) => !prev)}
               lastRefreshedLabel={lastRefreshedLabel}
@@ -263,6 +282,8 @@ export default function App() {
             />
           </div>
         )}
+
+        {activeTab === 'demo' && <DemoVideoPlayer />}
 
         {activeTab === 'source' && <PythonSourceExplorer files={pythonFiles} />}
 

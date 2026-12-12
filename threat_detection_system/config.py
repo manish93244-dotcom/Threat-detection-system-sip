@@ -2,6 +2,7 @@
 config.py
 Centralized configuration for the Automated Public-Space Threat Detection & Response System.
 Optimized for macOS Apple Silicon (PyTorch MPS) with automatic CUDA and CPU fallbacks.
+Includes Gmail SMTP security alert routing per emergency department.
 """
 
 from __future__ import annotations
@@ -54,18 +55,28 @@ SAHI_OVERLAP_HEIGHT_RATIO: float = float(os.getenv("SAHI_OVERLAP_HEIGHT_RATIO", 
 SAHI_OVERLAP_WIDTH_RATIO: float = float(os.getenv("SAHI_OVERLAP_WIDTH_RATIO", "0.2"))
 
 # =============================================================================
-# Alert Dispatch & Telegram Configuration
+# Alert Dispatch: Dry-Run, Gmail SMTP & Telegram Configuration
 # =============================================================================
 # When DRY_RUN_ALERTS is True, alerts still log to SQLite, save annotated evidence
-# snapshots, and print formatted dispatch notifications to the terminal without
-# making external Telegram API requests.
+# snapshots, and print formatted email & dispatch notifications to the terminal
+# without making external network calls.
 DRY_RUN_ALERTS: bool = os.getenv("DRY_RUN_ALERTS", "true").lower() in ("1", "true", "yes")
+
+# Gmail SMTP settings (use a 16-character Google App Password, never your account password)
+EMAIL_ALERTS_ENABLED: bool = os.getenv("EMAIL_ALERTS_ENABLED", "true").lower() in ("1", "true", "yes")
+SMTP_HOST: str = os.getenv("SMTP_HOST", "smtp.gmail.com")
+SMTP_PORT: int = int(os.getenv("SMTP_PORT", "465"))
+SMTP_SENDER_EMAIL: str = os.getenv("SMTP_SENDER_EMAIL", "")
+SMTP_APP_PASSWORD: str = os.getenv("SMTP_APP_PASSWORD", "")
+SMTP_TIMEOUT_SECONDS: int = int(os.getenv("SMTP_TIMEOUT_SECONDS", "15"))
+
+# Telegram Bot API settings (optional secondary channel)
 TELEGRAM_BOT_TOKEN: str = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID: str = os.getenv("TELEGRAM_CHAT_ID", "")
 TELEGRAM_TIMEOUT_SECONDS: int = int(os.getenv("TELEGRAM_TIMEOUT_SECONDS", "10"))
 
 # =============================================================================
-# Multi-Department Threat Routing Table
+# Multi-Department Threat Routing & Gmail Address Directory
 # =============================================================================
 DEPARTMENT_ROUTING: Dict[str, str] = {
     # Weapons & Armed Threats
@@ -84,6 +95,16 @@ DEPARTMENT_ROUTING: Dict[str, str] = {
 }
 
 DEFAULT_DEPARTMENT: str = "Central Security Command"
+
+# Replace each placeholder Gmail below (or set the corresponding environment variable)
+# with the real department Gmail inbox that should receive automated security alerts.
+DEPARTMENT_EMAILS: Dict[str, str] = {
+    "Police & Armed Security": os.getenv("POLICE_ALERT_EMAIL", "police.security.alerts@gmail.com"),
+    "Fire & Rescue Brigade": os.getenv("FIRE_ALERT_EMAIL", "fire.rescue.alerts@gmail.com"),
+    "Medical & Ambulance Unit": os.getenv("MEDICAL_ALERT_EMAIL", "medical.ambulance.alerts@gmail.com"),
+    "Bomb Squad & Control Room": os.getenv("BOMB_SQUAD_ALERT_EMAIL", "bombsquad.control.alerts@gmail.com"),
+    "Central Security Command": os.getenv("CENTRAL_ALERT_EMAIL", "central.security.alerts@gmail.com"),
+}
 
 # BGR color palette for OpenCV tactical HUD bounding boxes per agency
 DEPARTMENT_COLORS_BGR: Dict[str, Tuple[int, int, int]] = {

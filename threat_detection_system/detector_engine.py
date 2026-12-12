@@ -479,7 +479,7 @@ class ThreatDetectorEngine:
                     camera_zone=self.camera_zone,
                     inference_mode=mode_str,
                     device=self.device,
-                    async_telegram=async_telegram,
+                    async_delivery=async_telegram,
                 )
                 dispatched_records.append(record)
 
@@ -512,10 +512,11 @@ class ThreatDetectorEngine:
         frame_times: Deque[float] = deque(maxlen=30)
 
         logger.info(
-            "Starting live monitoring | Zone='%s' | Device='%s' | Mode='%s' | DryRun=%s",
+            "Starting live monitoring | Zone='%s' | Device='%s' | Mode='%s' | EmailAlerts=%s | DryRun=%s",
             self.camera_zone,
             self.device.upper(),
             "SAHI" if self.use_sahi else "YOLO",
+            self.dispatcher.email_alerts_enabled,
             self.dispatcher.dry_run,
         )
 
@@ -682,9 +683,11 @@ def parse_args() -> argparse.Namespace:
         help="Enable SAHI sliced inference for small objects in crowded frames.",
     )
     parser.add_argument(
+        "--live-alerts",
         "--live-telegram",
+        dest="live_alerts",
         action="store_true",
-        help="Disable dry-run mode and send live Telegram Bot API photo alerts.",
+        help="Disable dry-run mode and send live Gmail SMTP & Telegram security alerts.",
     )
     return parser.parse_args()
 
@@ -692,7 +695,7 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     source: Union[int, str] = int(args.source) if args.source.isdigit() else args.source
-    dry_run = False if args.live_telegram else config.DRY_RUN_ALERTS
+    dry_run = False if args.live_alerts else config.DRY_RUN_ALERTS
 
     engine = ThreatDetectorEngine(
         camera_zone=args.zone,

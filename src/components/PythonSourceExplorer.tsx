@@ -100,18 +100,18 @@ export const PythonSourceExplorer: React.FC<PythonSourceExplorerProps> = ({ file
             <div>
               <div className="flex items-center justify-between mb-1">
                 <span className="text-xs font-medium text-slate-600">
-                  Optional: Run with SAHI Sliced Inference for Small Objects
+                  3. Enable Live Automated Gmail Alerts (macOS Terminal)
                 </span>
                 <button
                   type="button"
-                  onClick={() => handleCopy('cmd-sahi', TERMINAL_COMMANDS.detectorSahi)}
+                  onClick={() => handleCopy('cmd-gmail', TERMINAL_COMMANDS.liveGmail)}
                   className="text-xs font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
                 >
-                  {copiedKey === 'cmd-sahi' ? 'Copied' : 'Copy'}
+                  {copiedKey === 'cmd-gmail' ? 'Copied' : 'Copy'}
                 </button>
               </div>
-              <pre className="bg-slate-900 text-slate-200 font-mono text-xs px-3.5 py-2.5 rounded-md overflow-x-auto">
-                {TERMINAL_COMMANDS.detectorSahi}
+              <pre className="bg-slate-900 text-amber-200 font-mono text-xs px-3.5 py-2.5 rounded-md overflow-x-auto">
+                {TERMINAL_COMMANDS.liveGmail}
               </pre>
             </div>
           </div>

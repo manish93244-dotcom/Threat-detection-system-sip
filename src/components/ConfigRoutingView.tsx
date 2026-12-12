@@ -1,10 +1,12 @@
 import React from 'react';
-import { RotateCcw } from 'lucide-react';
+import { Mail, RotateCcw } from 'lucide-react';
 import {
   DEFAULT_CONFIG,
+  DEFAULT_DEPARTMENT_EMAILS,
   DEPARTMENT_ACCENTS,
   DEPARTMENT_ROUTING,
   formatThreatLabel,
+  isValidEmail,
   type DepartmentName,
   type SystemConfig,
 } from '../lib/threatEngine';
@@ -13,6 +15,14 @@ interface ConfigRoutingViewProps {
   config: SystemConfig;
   onChange: (next: SystemConfig) => void;
 }
+
+const DEPARTMENT_ORDER: DepartmentName[] = [
+  'Police & Armed Security',
+  'Fire & Rescue Brigade',
+  'Medical & Ambulance Unit',
+  'Bomb Squad & Control Room',
+  'Central Security Command',
+];
 
 export const ConfigRoutingView: React.FC<ConfigRoutingViewProps> = ({ config, onChange }) => {
   const groupedDepartments = Object.entries(DEPARTMENT_ROUTING).reduce<
@@ -31,25 +41,39 @@ export const ConfigRoutingView: React.FC<ConfigRoutingViewProps> = ({ config, on
     },
   );
 
-  const activeAgencies = (Object.entries(groupedDepartments) as Array<[DepartmentName, string[]]>)
-    .filter(([, classes]) => classes.length > 0);
+  const handleDepartmentEmailChange = (dept: DepartmentName, value: string) => {
+    onChange({
+      ...config,
+      departmentEmails: {
+        ...config.departmentEmails,
+        [dept]: value,
+      },
+    });
+  };
+
+  const senderValid = config.senderEmail.trim() === '' || isValidEmail(config.senderEmail);
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-      {/* Left: Live config.py editor */}
-      <section className="lg:col-span-7 bg-white border border-slate-200 rounded-lg overflow-hidden">
+      {/* Left: Runtime & Gmail SMTP Settings */}
+      <section className="lg:col-span-6 bg-white border border-slate-200 rounded-lg overflow-hidden">
         <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-200">
           <div>
             <h2 className="text-sm font-semibold text-slate-900">
-              Runtime Parameters (config.py)
+              Runtime & Gmail SMTP Settings (config.py)
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Changes apply immediately to both the live HUD simulator and the exported config.py file.
+              Changes update both the live HUD simulator and the exported config.py module.
             </p>
           </div>
           <button
             type="button"
-            onClick={() => onChange({ ...DEFAULT_CONFIG })}
+            onClick={() =>
+              onChange({
+                ...DEFAULT_CONFIG,
+                departmentEmails: { ...DEFAULT_DEPARTMENT_EMAILS },
+              })
+            }
             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 transition-colors whitespace-nowrap cursor-pointer"
           >
             <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
@@ -92,13 +116,13 @@ export const ConfigRoutingView: React.FC<ConfigRoutingViewProps> = ({ config, on
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-2 border-t border-slate-100">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-3 border-t border-slate-100">
             <div>
               <label
                 htmlFor="cfg-confidence"
                 className="flex items-center justify-between text-xs font-medium text-slate-700 mb-1.5 tabular-nums"
               >
-                <span>Confidence Threshold</span>
+                <span>Confidence</span>
                 <span className="font-mono text-slate-900">{config.confidenceThreshold.toFixed(2)}</span>
               </label>
               <input
@@ -143,7 +167,7 @@ export const ConfigRoutingView: React.FC<ConfigRoutingViewProps> = ({ config, on
                 htmlFor="cfg-cooldown"
                 className="block text-xs font-medium text-slate-700 mb-1.5"
               >
-                Alert Cooldown (seconds)
+                Alert Cooldown (sec)
               </label>
               <input
                 id="cfg-cooldown"
@@ -162,72 +186,151 @@ export const ConfigRoutingView: React.FC<ConfigRoutingViewProps> = ({ config, on
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-3 border-t border-slate-100">
-            <label className="flex items-start gap-3 p-3 rounded-md border border-slate-200 cursor-pointer hover:bg-slate-50">
+          {/* Sender Gmail Configuration */}
+          <div className="pt-3 border-t border-slate-100 space-y-3">
+            <div>
+              <label
+                htmlFor="cfg-sender-email"
+                className="block text-xs font-medium text-slate-700 mb-1.5"
+              >
+                Sender Gmail Address (SMTP_SENDER_EMAIL)
+              </label>
               <input
-                type="checkbox"
-                checked={config.useSahi}
-                onChange={(e) => onChange({ ...config, useSahi: e.target.checked })}
-                className="mt-0.5 accent-slate-900"
+                id="cfg-sender-email"
+                type="email"
+                value={config.senderEmail}
+                onChange={(e) => onChange({ ...config, senderEmail: e.target.value })}
+                placeholder="your.alerts.account@gmail.com"
+                aria-invalid={!senderValid}
+                className={`w-full px-3 py-2 text-xs font-mono bg-white border rounded-md text-slate-900 focus:outline-none focus:ring-2 ${
+                  senderValid
+                    ? 'border-slate-300 focus:ring-slate-900/15'
+                    : 'border-red-500 focus:ring-red-500/20'
+                }`}
               />
-              <span>
-                <span className="block text-xs font-semibold text-slate-900">
-                  Enable SAHI Sliced Inference
-                </span>
-                <span className="block text-xs text-slate-500 mt-0.5">
-                  Uses get_sliced_prediction ({config.sahiSliceSize}x{config.sahiSliceSize} tiles) for small objects in crowded scenes.
-                </span>
-              </span>
-            </label>
+              {!senderValid ? (
+                <p className="text-[11px] text-red-600 mt-1">
+                  Enter a valid Gmail address (for example, security.alerts@gmail.com).
+                </p>
+              ) : (
+                <p className="text-[11px] text-slate-500 mt-1">
+                  Uses Gmail SMTP SSL (smtp.gmail.com:465). Export your 16-character Google App Password in your Mac terminal as <code className="font-mono text-slate-700">SMTP_APP_PASSWORD</code> (never stored in code).
+                </p>
+              )}
+            </div>
 
-            <label className="flex items-start gap-3 p-3 rounded-md border border-slate-200 cursor-pointer hover:bg-slate-50">
-              <input
-                type="checkbox"
-                checked={config.dryRunAlerts}
-                onChange={(e) => onChange({ ...config, dryRunAlerts: e.target.checked })}
-                className="mt-0.5 accent-slate-900"
-              />
-              <span>
-                <span className="block text-xs font-semibold text-slate-900">
-                  DRY_RUN_ALERTS Fallback Mode
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <label className="flex items-start gap-2.5 p-3 rounded-md border border-slate-200 cursor-pointer hover:bg-slate-50">
+                <input
+                  type="checkbox"
+                  checked={config.emailAlertsEnabled}
+                  onChange={(e) => onChange({ ...config, emailAlertsEnabled: e.target.checked })}
+                  className="mt-0.5 accent-slate-900"
+                />
+                <span>
+                  <span className="block text-xs font-semibold text-slate-900">
+                    Gmail Alerts
+                  </span>
+                  <span className="block text-[11px] text-slate-500 mt-0.5">
+                    Send HTML + JPEG alert email per agency.
+                  </span>
                 </span>
-                <span className="block text-xs text-slate-500 mt-0.5">
-                  Logs to SQLite, archives snapshots, and prints formatted terminal alerts without Telegram tokens.
+              </label>
+
+              <label className="flex items-start gap-2.5 p-3 rounded-md border border-slate-200 cursor-pointer hover:bg-slate-50">
+                <input
+                  type="checkbox"
+                  checked={config.useSahi}
+                  onChange={(e) => onChange({ ...config, useSahi: e.target.checked })}
+                  className="mt-0.5 accent-slate-900"
+                />
+                <span>
+                  <span className="block text-xs font-semibold text-slate-900">
+                    Enable SAHI Sliced Inference
+                  </span>
+                  <span className="block text-[11px] text-slate-500 mt-0.5">
+                    {config.sahiSliceSize}x{config.sahiSliceSize} overlapping tiles.
+                  </span>
                 </span>
-              </span>
-            </label>
+              </label>
+
+              <label className="flex items-start gap-2.5 p-3 rounded-md border border-slate-200 cursor-pointer hover:bg-slate-50">
+                <input
+                  type="checkbox"
+                  checked={config.dryRunAlerts}
+                  onChange={(e) => onChange({ ...config, dryRunAlerts: e.target.checked })}
+                  className="mt-0.5 accent-slate-900"
+                />
+                <span>
+                  <span className="block text-xs font-semibold text-slate-900">
+                    DRY_RUN_ALERTS
+                  </span>
+                  <span className="block text-[11px] text-slate-500 mt-0.5">
+                    Log & preview without sending live mail.
+                  </span>
+                </span>
+              </label>
+            </div>
           </div>
         </div>
       </section>
 
-      {/* Right: Multi-Department Routing Dictionary */}
-      <section className="lg:col-span-5 bg-white border border-slate-200 rounded-lg overflow-hidden">
-        <div className="px-5 py-3.5 border-b border-slate-200">
-          <h2 className="text-sm font-semibold text-slate-900">
-            Multi-Department Routing Matrix
-          </h2>
-          <p className="text-xs text-slate-500 mt-0.5">
-            Exact class-to-agency mappings enforced by alert_dispatcher.py.
-          </p>
+      {/* Right: Multi-Department Gmail Routing Directory */}
+      <section className="lg:col-span-6 bg-white border border-slate-200 rounded-lg overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900">
+              Department Gmail Routing Directory
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Enter the Gmail address for each department. Every verified threat emails its mapped agency automatically.
+            </p>
+          </div>
+          <Mail className="w-4 h-4 text-slate-500 shrink-0" aria-hidden="true" />
         </div>
 
         <div className="divide-y divide-slate-100">
-          {activeAgencies.map(([dept, classes]) => {
+          {DEPARTMENT_ORDER.map((dept) => {
+            const classes = groupedDepartments[dept];
             const accent = DEPARTMENT_ACCENTS[dept];
+            const emailVal = config.departmentEmails[dept] ?? '';
+            const valid = isValidEmail(emailVal);
+            const inputId = `dept-email-${accent.code.toLowerCase()}`;
+
             return (
-              <div key={dept} className="px-5 py-4">
-                <div className="flex items-center justify-between gap-2">
-                  <h3 className={`text-xs font-semibold ${accent.textClass}`}>{dept}</h3>
-                  <span className="font-mono text-[11px] text-slate-500 tabular-nums">
-                    {classes.length} {classes.length === 1 ? 'class' : 'classes'}
+              <div key={dept} className="px-5 py-3.5 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label
+                    htmlFor={inputId}
+                    className={`text-xs font-semibold ${accent.textClass}`}
+                  >
+                    {dept}
+                  </label>
+                  <span className="font-mono text-[11px] text-slate-500">
+                    {classes.length > 0
+                      ? classes.map((c) => formatThreatLabel(c)).join(' · ')
+                      : 'Fallback / Unmapped'}
                   </span>
                 </div>
-                <p className="text-xs text-slate-600 mt-1.5 font-mono leading-relaxed">
-                  {classes.map((cls) => cls).join(' · ')}
-                </p>
-                <p className="text-[11px] text-slate-500 mt-1">
-                  Display labels: {classes.map(formatThreatLabel).join(', ')}
-                </p>
+
+                <input
+                  id={inputId}
+                  type="email"
+                  value={emailVal}
+                  onChange={(e) => handleDepartmentEmailChange(dept, e.target.value)}
+                  aria-invalid={!valid}
+                  placeholder={`Enter Gmail for ${dept}`}
+                  className={`w-full px-3 py-1.5 text-xs font-mono bg-white border rounded-md text-slate-900 focus:outline-none focus:ring-2 ${
+                    valid
+                      ? 'border-slate-300 focus:ring-slate-900/15'
+                      : 'border-red-500 focus:ring-red-500/20'
+                  }`}
+                />
+                {!valid && (
+                  <p className="text-[11px] text-red-600">
+                    Provide a valid recipient Gmail address for {dept}.
+                  </p>
+                )}
               </div>
             );
           })}
