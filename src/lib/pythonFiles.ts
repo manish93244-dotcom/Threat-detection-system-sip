@@ -14,7 +14,7 @@ export interface PythonProjectFile {
 
 export const FOLDER_TREE = `threat_detection_system/
 ├── config.py           # Settings, MPS/CUDA/CPU & routing
-├── alert_dispatcher.py # SQLite DB, snapshots & Telegram
+├── alert_dispatcher.py # SQLite DB, snapshots & Gmail/TG
 ├── detector_engine.py  # OpenCV + YOLO/SAHI + HUD engine
 ├── dashboard.py        # Streamlit command center & video UI
 ├── models/             # Optional best.pt (else yolo26n.pt)
@@ -29,6 +29,9 @@ export const TERMINAL_COMMANDS = {
   liveGmail: `export DRY_RUN_ALERTS=false
 export SMTP_SENDER_EMAIL="your.alerts.account@gmail.com"
 export SMTP_APP_PASSWORD="xxxx xxxx xxxx xxxx"
+# Instant Gmail test (no webcam required):
+python alert_dispatcher.py --threat knife --to your.inbox@gmail.com --live
+# Live webcam detection with automated Gmail alerts:
 python detector_engine.py --live-alerts`,
 };
 

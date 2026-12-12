@@ -12,9 +12,9 @@ import logging
 import platform
 import time
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Deque, Dict, List, Optional, Tuple, Union
 
 import cv2
 import numpy as np
@@ -42,7 +42,7 @@ class Detection:
 
     label: str
     confidence: float
-    bbox: Tuple[int, int, int, int]  # (x1, y1, x2, y2)
+    bbox: tuple[int, int, int, int]  # (x1, y1, x2, y2)
     department: str
     is_threat: bool
 
@@ -55,9 +55,9 @@ class TemporalPersistenceFilter:
 
     def __init__(self, required_frames: int = config.PERSISTENCE_FRAMES) -> None:
         self.required_frames = max(1, int(required_frames))
-        self._streaks: Dict[str, int] = {}
+        self._streaks: dict[str, int] = {}
 
-    def update(self, detected_threats: Dict[str, float]) -> Dict[str, int]:
+    def update(self, detected_threats: dict[str, float]) -> dict[str, int]:
         """
         Update consecutive frame counts for all tracked threat classes.
         Returns the current streak dictionary.
@@ -87,19 +87,19 @@ class PerClassCooldownTimer:
 
     def __init__(self, cooldown_seconds: float = config.ALERT_COOLDOWN_SECONDS) -> None:
         self.cooldown_seconds = max(0.0, float(cooldown_seconds))
-        self._last_alert_time: Dict[str, float] = {}
+        self._last_alert_time: dict[str, float] = {}
 
-    def can_alert(self, label: str, now: Optional[float] = None) -> bool:
+    def can_alert(self, label: str, now: float | None = None) -> bool:
         current = time.monotonic() if now is None else now
         last_time = self._last_alert_time.get(label)
         if last_time is None:
             return True
         return (current - last_time) >= self.cooldown_seconds
 
-    def record_alert(self, label: str, now: Optional[float] = None) -> None:
+    def record_alert(self, label: str, now: float | None = None) -> None:
         self._last_alert_time[label] = time.monotonic() if now is None else now
 
-    def remaining_seconds(self, label: str, now: Optional[float] = None) -> float:
+    def remaining_seconds(self, label: str, now: float | None = None) -> float:
         current = time.monotonic() if now is None else now
         last_time = self._last_alert_time.get(label)
         if last_time is None:
@@ -125,8 +125,8 @@ class ThreatDetectorEngine:
         cooldown_seconds: float = config.ALERT_COOLDOWN_SECONDS,
         use_sahi: bool = config.USE_SAHI,
         dry_run_alerts: bool = config.DRY_RUN_ALERTS,
-        model_path_override: Optional[str] = None,
-        dispatcher: Optional[AlertDispatcher] = None,
+        model_path_override: str | None = None,
+        dispatcher: AlertDispatcher | None = None,
     ) -> None:
         config.ensure_directories()
 
@@ -144,10 +144,10 @@ class ThreatDetectorEngine:
         else:
             self.model_path, self.is_custom_model = config.resolve_model_path()
 
-        self.yolo_model: Optional[YOLO] = None
+        self.yolo_model: YOLO | None = None
         self.sahi_model = None
         self._active_banner_text: str = ""
-        self._active_banner_color: Tuple[int, int, int] = (45, 45, 235)
+        self._active_banner_color: tuple[int, int, int] = (45, 45, 235)
         self._banner_expiry: float = 0.0
 
         self._load_models()
@@ -200,7 +200,7 @@ class ThreatDetectorEngine:
             self.use_sahi = False
         return self.use_sahi
 
-    def _predict_standard_yolo(self, frame: np.ndarray) -> List[Detection]:
+    def _predict_standard_yolo(self, frame: np.ndarray) -> list[Detection]:
         assert self.yolo_model is not None
         try:
             results = self.yolo_model.predict(
@@ -222,7 +222,7 @@ class ThreatDetectorEngine:
             else:
                 raise
 
-        detections: List[Detection] = []
+        detections: list[Detection] = []
         if not results:
             return detections
 
@@ -250,7 +250,7 @@ class ThreatDetectorEngine:
             )
         return detections
 
-    def _predict_sahi(self, frame: np.ndarray) -> List[Detection]:
+    def _predict_sahi(self, frame: np.ndarray) -> list[Detection]:
         if self.sahi_model is None:
             self._init_sahi_model()
         if self.sahi_model is None:
@@ -270,7 +270,7 @@ class ThreatDetectorEngine:
             verbose=0,
         )
 
-        detections: List[Detection] = []
+        detections: list[Detection] = []
         for obj in sahi_result.object_prediction_list:
             conf = float(obj.score.value)
             if conf < self.confidence_threshold:
@@ -290,7 +290,7 @@ class ThreatDetectorEngine:
             )
         return detections
 
-    def detect_frame(self, frame: np.ndarray) -> List[Detection]:
+    def detect_frame(self, frame: np.ndarray) -> list[Detection]:
         """Run either SAHI sliced inference or standard YOLO inference on one BGR frame."""
         if self.use_sahi:
             return self._predict_sahi(frame)
@@ -299,9 +299,9 @@ class ThreatDetectorEngine:
     def draw_tactical_hud(
         self,
         frame: np.ndarray,
-        detections: List[Detection],
+        detections: list[Detection],
         fps: float,
-        now_monotonic: Optional[float] = None,
+        now_monotonic: float | None = None,
     ) -> np.ndarray:
         """Render clean tactical bounding boxes, telemetry header, and alert status banner."""
         annotated = frame.copy()
@@ -429,7 +429,7 @@ class ThreatDetectorEngine:
         frame: np.ndarray,
         fps: float = 0.0,
         async_telegram: bool = True,
-    ) -> Tuple[np.ndarray, List[Detection], List[IncidentRecord]]:
+    ) -> tuple[np.ndarray, list[Detection], list[IncidentRecord]]:
         """
         Full per-frame pipeline:
         1. Run detection (YOLO or SAHI)
@@ -441,7 +441,7 @@ class ThreatDetectorEngine:
         detections = self.detect_frame(frame)
 
         # Aggregate highest confidence per monitored threat class in this frame
-        frame_threats: Dict[str, float] = {}
+        frame_threats: dict[str, float] = {}
         for det in detections:
             if det.is_threat:
                 prev = frame_threats.get(det.label, 0.0)
@@ -451,7 +451,7 @@ class ThreatDetectorEngine:
         self.persistence.update(frame_threats)
         annotated = self.draw_tactical_hud(frame, detections, fps=fps, now_monotonic=now)
 
-        dispatched_records: List[IncidentRecord] = []
+        dispatched_records: list[IncidentRecord] = []
         mode_str = "SAHI" if self.use_sahi else "YOLO"
 
         for threat_label, max_conf in frame_threats.items():
@@ -485,7 +485,7 @@ class ThreatDetectorEngine:
 
         return annotated, detections, dispatched_records
 
-    def _open_capture(self, source: Union[int, str]) -> cv2.VideoCapture:
+    def _open_capture(self, source: int | str) -> cv2.VideoCapture:
         """Open webcam or video stream cleanly, using AVFoundation on macOS webcams."""
         if isinstance(source, int) and platform.system() == "Darwin":
             cap = cv2.VideoCapture(source, cv2.CAP_AVFOUNDATION)
@@ -494,7 +494,7 @@ class ThreatDetectorEngine:
             cap.release()
         return cv2.VideoCapture(source)
 
-    def run_live(self, source: Union[int, str] = config.CAMERA_SOURCE) -> None:
+    def run_live(self, source: int | str = config.CAMERA_SOURCE) -> None:
         """Run the interactive real-time OpenCV detection window until 'q' is pressed."""
         cap = self._open_capture(source)
         if not cap.isOpened():
@@ -509,7 +509,7 @@ class ThreatDetectorEngine:
             cap.set(cv2.CAP_PROP_FRAME_HEIGHT, config.FRAME_HEIGHT)
 
         window_name = f"Threat Detection HUD - {self.camera_zone}"
-        frame_times: Deque[float] = deque(maxlen=30)
+        frame_times: deque[float] = deque(maxlen=30)
 
         logger.info(
             "Starting live monitoring | Zone='%s' | Device='%s' | Mode='%s' | EmailAlerts=%s | DryRun=%s",
@@ -556,11 +556,11 @@ class ThreatDetectorEngine:
 
     def process_video_file(
         self,
-        input_path: Union[str, Path],
-        output_path: Union[str, Path],
-        progress_callback: Optional[Callable[[int, int], None]] = None,
+        input_path: str | Path,
+        output_path: str | Path,
+        progress_callback: Callable[[int, int], None] | None = None,
         frame_stride: int = 1,
-    ) -> Dict[str, object]:
+    ) -> dict[str, object]:
         """
         Process an uploaded/local video file frame-by-frame, saving an annotated MP4
         and logging confirmed threats to SQLite. Used by dashboard.py.
@@ -600,7 +600,7 @@ class ThreatDetectorEngine:
 
         processed = 0
         frame_idx = 0
-        triggered_alerts: List[IncidentRecord] = []
+        triggered_alerts: list[IncidentRecord] = []
         t0 = time.perf_counter()
 
         try:
@@ -694,7 +694,7 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    source: Union[int, str] = int(args.source) if args.source.isdigit() else args.source
+    source: int | str = int(args.source) if args.source.isdigit() else args.source
     dry_run = False if args.live_alerts else config.DRY_RUN_ALERTS
 
     engine = ThreatDetectorEngine(

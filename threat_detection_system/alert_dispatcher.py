@@ -7,6 +7,7 @@ multi-department threat routing, automated Gmail SMTP security alert emails
 
 from __future__ import annotations
 
+import argparse
 import html
 import logging
 import re
@@ -19,7 +20,7 @@ from datetime import datetime, timezone
 from email.message import EmailMessage
 from email.utils import make_msgid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 import cv2
 import numpy as np
@@ -63,7 +64,7 @@ def resolve_department(threat_class: str) -> str:
 
 def resolve_department_email(
     department: str,
-    department_emails: Optional[Dict[str, str]] = None,
+    department_emails: dict[str, str] | None = None,
 ) -> str:
     """Return the configured Gmail address for a given emergency response agency."""
     directory = department_emails if department_emails is not None else config.DEPARTMENT_EMAILS
@@ -101,7 +102,7 @@ class AlertDispatcher:
         smtp_port: int = config.SMTP_PORT,
         smtp_sender_email: str = config.SMTP_SENDER_EMAIL,
         smtp_app_password: str = config.SMTP_APP_PASSWORD,
-        department_emails: Optional[Dict[str, str]] = None,
+        department_emails: dict[str, str] | None = None,
         telegram_bot_token: str = config.TELEGRAM_BOT_TOKEN,
         telegram_chat_id: str = config.TELEGRAM_CHAT_ID,
     ) -> None:
@@ -242,8 +243,8 @@ class AlertDispatcher:
     def _update_channel_statuses(
         self,
         incident_id: int,
-        dispatch_status: Optional[str] = None,
-        email_status: Optional[str] = None,
+        dispatch_status: str | None = None,
+        email_status: str | None = None,
     ) -> None:
         with self._db_lock:
             with self._connect() as conn:
@@ -401,7 +402,7 @@ class AlertDispatcher:
         self,
         record: IncidentRecord,
         snapshot_path: Path,
-    ) -> Tuple[bool, str]:
+    ) -> tuple[bool, str]:
         """Deliver a security alert email via Gmail SMTP over SSL (smtp.gmail.com:465)."""
         if not self.email_alerts_enabled:
             return False, "EMAIL_ALERTS_ENABLED=False"
@@ -469,7 +470,7 @@ class AlertDispatcher:
         lines.append(f"{divider}\n")
         print("\n".join(lines), flush=True)
 
-    def send_telegram_photo(self, snapshot_path: Path, caption: str) -> Tuple[bool, str]:
+    def send_telegram_photo(self, snapshot_path: Path, caption: str) -> tuple[bool, str]:
         """Dispatch an annotated snapshot to Telegram using sendPhoto."""
         if not self.telegram_bot_token or not self.telegram_chat_id:
             return False, "Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID"
@@ -507,11 +508,13 @@ class AlertDispatcher:
         inference_mode: str = "YOLO",
         device: str = "CPU",
         async_delivery: bool = True,
+        async_telegram: bool | None = None,
     ) -> IncidentRecord:
         """
         Persist an incident to SQLite, save its annotated snapshot, and dispatch
         agency-routed security alerts via Gmail SMTP (and optionally Telegram) or dry-run.
         """
+        use_async = async_delivery if async_telegram is None else async_telegram
         normalized_threat = normalize_threat_label(threat_type)
         department = resolve_department(normalized_threat)
         email_recipient = resolve_department_email(department, self.department_emails)
@@ -632,7 +635,7 @@ class AlertDispatcher:
             )
             self._print_terminal_alert(updated_record, email_note=email_note, telegram_note=tg_note)
 
-        if async_delivery:
+        if use_async:
             thread = threading.Thread(target=_deliver_all, daemon=True)
             thread.start()
             return record
@@ -654,7 +657,7 @@ class AlertDispatcher:
             email_status=statuses[1] or initial_email_status,
         )
 
-    def get_incident_statuses(self, incident_id: int) -> Tuple[Optional[str], Optional[str]]:
+    def get_incident_statuses(self, incident_id: int) -> tuple[str | None, str | None]:
         with self._db_lock:
             with self._connect() as conn:
                 row = conn.execute(
@@ -665,7 +668,7 @@ class AlertDispatcher:
                     return None, None
                 return str(row["dispatch_status"]), str(row["email_status"])
 
-    def fetch_incidents(self, limit: int = 500) -> List[Dict[str, Any]]:
+    def fetch_incidents(self, limit: int = 500) -> list[dict[str, Any]]:
         """Retrieve recent incidents ordered newest-first."""
         with self._db_lock:
             with self._connect() as conn:
@@ -681,3 +684,63 @@ class AlertDispatcher:
                     (int(limit),),
                 ).fetchall()
                 return [dict(row) for row in rows]
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(
+        description="Send a test security alert email to verify Gmail SMTP department routing."
+    )
+    parser.add_argument(
+        "--threat",
+        default="knife",
+        help="Threat class to simulate (e.g. knife, fire, fallen_person, unattended_bag).",
+    )
+    parser.add_argument(
+        "--zone",
+        default=config.CAMERA_ZONE,
+        help="Camera zone label for the test alert.",
+    )
+    parser.add_argument(
+        "--to",
+        default="",
+        help="Optional override recipient Gmail address for this test.",
+    )
+    parser.add_argument(
+        "--live",
+        action="store_true",
+        help="Disable dry-run mode and send a real Gmail SMTP security alert.",
+    )
+    args = parser.parse_args()
+
+    dept = resolve_department(args.threat)
+    overrides = dict(config.DEPARTMENT_EMAILS)
+    if args.to.strip():
+        overrides[dept] = args.to.strip()
+
+    test_frame = np.zeros((480, 640, 3), dtype=np.uint8)
+    cv2.rectangle(test_frame, (120, 120), (520, 360), (45, 45, 235), 2)
+    cv2.putText(
+        test_frame,
+        f"TEST ALERT: {args.threat.upper()} -> {dept}",
+        (40, 60),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.65,
+        (255, 255, 255),
+        2,
+        cv2.LINE_AA,
+    )
+
+    dispatcher = AlertDispatcher(
+        dry_run=False if args.live else config.DRY_RUN_ALERTS,
+        department_emails=overrides,
+    )
+    result = dispatcher.dispatch_alert(
+        annotated_frame=test_frame,
+        threat_type=args.threat,
+        confidence=0.94,
+        camera_zone=args.zone,
+        inference_mode="YOLO",
+        device=config.get_compute_device(),
+        async_delivery=False,
+    )
+    print(f"Test complete -> Email Status: {result.email_status} | Recipient: {result.email_recipient}")

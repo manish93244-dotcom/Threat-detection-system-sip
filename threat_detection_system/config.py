@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Dict, Tuple, Union
 
 import torch
 
@@ -27,7 +26,7 @@ FALLBACK_MODEL_NAME: str = os.getenv("FALLBACK_MODEL_NAME", "yolo26n.pt")
 # =============================================================================
 # Video Source & Camera Zone
 # =============================================================================
-def _parse_camera_source(raw: str) -> Union[int, str]:
+def _parse_camera_source(raw: str) -> int | str:
     raw_stripped = raw.strip()
     if raw_stripped.isdigit():
         return int(raw_stripped)
@@ -35,7 +34,7 @@ def _parse_camera_source(raw: str) -> Union[int, str]:
 
 
 # 0 = default macOS webcam; can also be an RTSP URL or path to a local video file
-CAMERA_SOURCE: Union[int, str] = _parse_camera_source(os.getenv("CAMERA_SOURCE", "0"))
+CAMERA_SOURCE: int | str = _parse_camera_source(os.getenv("CAMERA_SOURCE", "0"))
 CAMERA_ZONE: str = os.getenv("CAMERA_ZONE", "Main Plaza - Gate North")
 FRAME_WIDTH: int = int(os.getenv("FRAME_WIDTH", "1280"))
 FRAME_HEIGHT: int = int(os.getenv("FRAME_HEIGHT", "720"))
@@ -78,7 +77,7 @@ TELEGRAM_TIMEOUT_SECONDS: int = int(os.getenv("TELEGRAM_TIMEOUT_SECONDS", "10"))
 # =============================================================================
 # Multi-Department Threat Routing & Gmail Address Directory
 # =============================================================================
-DEPARTMENT_ROUTING: Dict[str, str] = {
+DEPARTMENT_ROUTING: dict[str, str] = {
     # Weapons & Armed Threats
     "gun": "Police & Armed Security",
     "rifle": "Police & Armed Security",
@@ -98,7 +97,7 @@ DEFAULT_DEPARTMENT: str = "Central Security Command"
 
 # Replace each placeholder Gmail below (or set the corresponding environment variable)
 # with the real department Gmail inbox that should receive automated security alerts.
-DEPARTMENT_EMAILS: Dict[str, str] = {
+DEPARTMENT_EMAILS: dict[str, str] = {
     "Police & Armed Security": os.getenv("POLICE_ALERT_EMAIL", "police.security.alerts@gmail.com"),
     "Fire & Rescue Brigade": os.getenv("FIRE_ALERT_EMAIL", "fire.rescue.alerts@gmail.com"),
     "Medical & Ambulance Unit": os.getenv("MEDICAL_ALERT_EMAIL", "medical.ambulance.alerts@gmail.com"),
@@ -107,7 +106,7 @@ DEPARTMENT_EMAILS: Dict[str, str] = {
 }
 
 # BGR color palette for OpenCV tactical HUD bounding boxes per agency
-DEPARTMENT_COLORS_BGR: Dict[str, Tuple[int, int, int]] = {
+DEPARTMENT_COLORS_BGR: dict[str, tuple[int, int, int]] = {
     "Police & Armed Security": (45, 45, 235),     # Crimson Red
     "Fire & Rescue Brigade": (20, 115, 245),      # Signal Orange
     "Medical & Ambulance Unit": (230, 145, 30),   # Medical Blue
@@ -139,7 +138,7 @@ def get_compute_device() -> str:
     return "cpu"
 
 
-def resolve_model_path() -> Tuple[str, bool]:
+def resolve_model_path() -> tuple[str, bool]:
     """
     Return (model_path_or_name, is_custom_model).
     Uses models/best.pt if present; otherwise falls back to yolo26n.pt.

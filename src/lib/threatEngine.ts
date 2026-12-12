@@ -427,8 +427,8 @@ export function applyConfigToPythonSource(baseConfigPy: string, cfg: SystemConfi
       `FALLBACK_MODEL_NAME: str = os.getenv("FALLBACK_MODEL_NAME", "${escapedFallback}")`,
     )
     .replace(
-      /CAMERA_SOURCE: Union\[int, str\] = _parse_camera_source\(os\.getenv\("CAMERA_SOURCE", "[^"]*"\)\)/,
-      `CAMERA_SOURCE: Union[int, str] = _parse_camera_source(os.getenv("CAMERA_SOURCE", "${escapedSource}"))`,
+      /CAMERA_SOURCE: (?:int \| str|Union\[int, str\]) = _parse_camera_source\(os\.getenv\("CAMERA_SOURCE", "[^"]*"\)\)/,
+      `CAMERA_SOURCE: int | str = _parse_camera_source(os.getenv("CAMERA_SOURCE", "${escapedSource}"))`,
     )
     .replace(
       /CAMERA_ZONE: str = os\.getenv\("CAMERA_ZONE", "[^"]*"\)/,

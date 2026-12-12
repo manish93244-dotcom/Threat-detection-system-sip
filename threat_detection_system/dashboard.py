@@ -13,7 +13,6 @@ import sqlite3
 import tempfile
 import time
 from pathlib import Path
-from typing import Tuple
 
 import pandas as pd
 import streamlit as st
@@ -98,7 +97,7 @@ def get_cached_engine(
     )
 
 
-def compute_kpis(df: pd.DataFrame) -> Tuple[int, int, str, int]:
+def compute_kpis(df: pd.DataFrame) -> tuple[int, int, str, int]:
     """Return (total_threats, active_zones, most_frequent_threat, departments_alerted)."""
     if df.empty:
         return 0, 0, "None", 0
