@@ -147,11 +147,11 @@ export const DEPARTMENT_ACCENTS: Record<
 export const DEFAULT_CONFIG: SystemConfig = {
   cameraSource: '0',
   cameraZone: 'Main Plaza - Gate North',
-  confidenceThreshold: 0.45,
+  confidenceThreshold: 0.5,
   persistenceFrames: 5,
   alertCooldownSeconds: 30,
   modelPath: 'models/best.pt',
-  fallbackModelName: 'yolo26n.pt',
+  fallbackModelName: 'yolo26m.pt',
   useSahi: false,
   dryRunAlerts: true,
   emailAlertsEnabled: true,

@@ -114,6 +114,24 @@ export const PythonSourceExplorer: React.FC<PythonSourceExplorerProps> = ({ file
                 {TERMINAL_COMMANDS.liveGmail}
               </pre>
             </div>
+
+            <div>
+              <div className="flex items-center justify-between mb-1">
+                <span className="text-xs font-medium text-slate-600">
+                  4. Upgrade Accuracy (YOLO-World v2 & Custom 2-Stage Training)
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleCopy('cmd-train', TERMINAL_COMMANDS.advancedModel)}
+                  className="text-xs font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
+                >
+                  {copiedKey === 'cmd-train' ? 'Copied' : 'Copy'}
+                </button>
+              </div>
+              <pre className="bg-slate-900 text-violet-200 font-mono text-xs px-3.5 py-2.5 rounded-md overflow-x-auto">
+                {TERMINAL_COMMANDS.advancedModel}
+              </pre>
+            </div>
           </div>
         </section>
       </div>

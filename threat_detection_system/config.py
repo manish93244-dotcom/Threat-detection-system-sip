@@ -21,7 +21,14 @@ EVIDENCE_DIR: Path = BASE_DIR / "evidence_snapshots"
 DB_PATH: Path = BASE_DIR / "incidents.db"
 
 CUSTOM_MODEL_PATH: Path = MODELS_DIR / "best.pt"
-FALLBACK_MODEL_NAME: str = os.getenv("FALLBACK_MODEL_NAME", "yolo26n.pt")
+
+# Open-Vocabulary YOLO-World v2 (detects all 9 threats + filters eyeglasses/phones out-of-the-box)
+USE_OPEN_VOCAB: bool = os.getenv("USE_OPEN_VOCAB", "true").lower() in ("1", "true", "yes")
+OPEN_VOCAB_MODEL_NAME: str = os.getenv("OPEN_VOCAB_MODEL_NAME", "yolov8m-worldv2.pt")
+
+# Standard YOLO fallback (upgraded from nano to medium for much higher weapon accuracy)
+FALLBACK_MODEL_NAME: str = os.getenv("FALLBACK_MODEL_NAME", "yolo26m.pt")
+INFERENCE_IMGSZ: int = int(os.getenv("INFERENCE_IMGSZ", "640"))
 
 # =============================================================================
 # Video Source & Camera Zone
@@ -42,9 +49,27 @@ FRAME_HEIGHT: int = int(os.getenv("FRAME_HEIGHT", "720"))
 # =============================================================================
 # Inference & Temporal Filtering Settings
 # =============================================================================
-CONFIDENCE_THRESHOLD: float = float(os.getenv("CONFIDENCE_THRESHOLD", "0.45"))
+CONFIDENCE_THRESHOLD: float = float(os.getenv("CONFIDENCE_THRESHOLD", "0.50"))
 PERSISTENCE_FRAMES: int = int(os.getenv("PERSISTENCE_FRAMES", "5"))
 ALERT_COOLDOWN_SECONDS: int = int(os.getenv("ALERT_COOLDOWN_SECONDS", "30"))
+
+# Stricter per-class confidence thresholds to reduce false positives (e.g. glasses -> scissors)
+CLASS_CONFIDENCE_THRESHOLDS: dict[str, float] = {
+    "gun": 0.50,
+    "rifle": 0.50,
+    "pistol": 0.50,
+    "knife": 0.48,
+    "scissors": 0.68,
+    "fire": 0.50,
+    "smoke": 0.52,
+    "fallen_person": 0.55,
+    "unattended_bag": 0.55,
+}
+
+# Distractor suppression & bounding-box sanity limits
+DISTRACTOR_IOU_SUPPRESSION_THRESHOLD: float = float(os.getenv("DISTRACTOR_IOU_THRESHOLD", "0.40"))
+MIN_THREAT_BOX_AREA_RATIO: float = 0.0008
+MAX_THREAT_BOX_AREA_RATIO: float = 0.75
 
 # SAHI (Slicing Aided Hyper Inference) settings for small objects in crowded scenes
 USE_SAHI: bool = os.getenv("USE_SAHI", "false").lower() in ("1", "true", "yes")
@@ -94,6 +119,58 @@ DEPARTMENT_ROUTING: dict[str, str] = {
 }
 
 DEFAULT_DEPARTMENT: str = "Central Security Command"
+
+# Canonical 9 threat classes for custom training (train_threat_model.py)
+THREAT_CLASSES: list[str] = [
+    "gun",
+    "rifle",
+    "pistol",
+    "knife",
+    "scissors",
+    "fire",
+    "smoke",
+    "fallen_person",
+    "unattended_bag",
+]
+
+# Open-vocabulary prompts mapped to canonical threat classes (used by YOLO-World v2)
+PROMPT_TO_CANONICAL_THREAT: dict[str, str] = {
+    "gun": "gun",
+    "firearm": "gun",
+    "rifle": "rifle",
+    "pistol": "pistol",
+    "handgun": "pistol",
+    "knife": "knife",
+    "kitchen knife": "knife",
+    "sharp blade": "knife",
+    "scissors": "scissors",
+    "fire": "fire",
+    "flames": "fire",
+    "smoke": "smoke",
+    "fallen person": "fallen_person",
+    "person lying on floor": "fallen_person",
+    "unattended bag": "unattended_bag",
+    "abandoned backpack": "unattended_bag",
+}
+
+# Hard-negative distractor classes so everyday items are NOT misclassified as weapons
+OPEN_VOCAB_DISTRACTOR_CLASSES: list[str] = [
+    "eyeglasses",
+    "glasses",
+    "sunglasses",
+    "cell phone",
+    "smartphone",
+    "pen",
+    "remote control",
+    "water bottle",
+    "cup",
+    "wallet",
+    "keys",
+    "headphones",
+    "ceiling fan",
+    "person",
+    "laptop",
+]
 
 # Replace each placeholder Gmail below (or set the corresponding environment variable)
 # with the real department Gmail inbox that should receive automated security alerts.

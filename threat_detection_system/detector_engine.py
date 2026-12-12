@@ -20,6 +20,11 @@ import cv2
 import numpy as np
 from ultralytics import YOLO
 
+try:
+    from ultralytics import YOLOWorld
+except ImportError:
+    YOLOWorld = None  # type: ignore[assignment]
+
 import config
 from alert_dispatcher import (
     AlertDispatcher,
@@ -45,6 +50,46 @@ class Detection:
     bbox: tuple[int, int, int, int]  # (x1, y1, x2, y2)
     department: str
     is_threat: bool
+
+
+def compute_iou(
+    box_a: tuple[int, int, int, int],
+    box_b: tuple[int, int, int, int],
+) -> float:
+    """Compute Intersection-over-Union (IoU) between two xyxy bounding boxes."""
+    ax1, ay1, ax2, ay2 = box_a
+    bx1, by1, bx2, by2 = box_b
+    inter_x1 = max(ax1, bx1)
+    inter_y1 = max(ay1, by1)
+    inter_x2 = min(ax2, bx2)
+    inter_y2 = min(ay2, by2)
+    inter_w = max(0, inter_x2 - inter_x1)
+    inter_h = max(0, inter_y2 - inter_y1)
+    inter_area = inter_w * inter_h
+    if inter_area <= 0:
+        return 0.0
+    area_a = max(0, ax2 - ax1) * max(0, ay2 - ay1)
+    area_b = max(0, bx2 - bx1) * max(0, by2 - by1)
+    union_area = area_a + area_b - inter_area
+    return float(inter_area / union_area) if union_area > 0 else 0.0
+
+
+def map_raw_label(raw_label: str) -> tuple[str, bool]:
+    """
+    Map a raw model class label (custom YOLO, COCO, or YOLO-World prompt)
+    into (canonical_label, is_monitored_threat).
+    """
+    cleaned = raw_label.strip().lower()
+    if cleaned in config.PROMPT_TO_CANONICAL_THREAT:
+        canonical = config.PROMPT_TO_CANONICAL_THREAT[cleaned]
+        return canonical, is_monitored_threat(canonical)
+
+    normalized = normalize_threat_label(cleaned)
+    if normalized in config.PROMPT_TO_CANONICAL_THREAT:
+        canonical = config.PROMPT_TO_CANONICAL_THREAT[normalized]
+        return canonical, is_monitored_threat(canonical)
+
+    return normalized, is_monitored_threat(normalized)
 
 
 class TemporalPersistenceFilter:
@@ -124,6 +169,8 @@ class ThreatDetectorEngine:
         persistence_frames: int = config.PERSISTENCE_FRAMES,
         cooldown_seconds: float = config.ALERT_COOLDOWN_SECONDS,
         use_sahi: bool = config.USE_SAHI,
+        use_open_vocab: bool = config.USE_OPEN_VOCAB,
+        imgsz: int = config.INFERENCE_IMGSZ,
         dry_run_alerts: bool = config.DRY_RUN_ALERTS,
         model_path_override: str | None = None,
         dispatcher: AlertDispatcher | None = None,
@@ -133,6 +180,8 @@ class ThreatDetectorEngine:
         self.camera_zone = camera_zone
         self.confidence_threshold = float(confidence_threshold)
         self.use_sahi = bool(use_sahi)
+        self.use_open_vocab = bool(use_open_vocab)
+        self.imgsz = max(320, int(imgsz))
         self.device = config.get_compute_device()
         self.dispatcher = dispatcher or AlertDispatcher(dry_run=dry_run_alerts)
         self.persistence = TemporalPersistenceFilter(required_frames=persistence_frames)
@@ -146,6 +195,7 @@ class ThreatDetectorEngine:
 
         self.yolo_model: YOLO | None = None
         self.sahi_model = None
+        self.is_open_vocab_active: bool = False
         self._active_banner_text: str = ""
         self._active_banner_color: tuple[int, int, int] = (45, 45, 235)
         self._banner_expiry: float = 0.0
@@ -153,20 +203,70 @@ class ThreatDetectorEngine:
         self._load_models()
 
     def _load_models(self) -> None:
-        """Load Ultralytics YOLO model and lazily prepare SAHI wrapper if requested."""
-        source_kind = "custom model" if self.is_custom_model else "fallback pretrained model"
-        logger.info("Loading %s '%s' on device '%s'...", source_kind, self.model_path, self.device)
-        try:
+        """
+        3-tier model loading priority:
+        1. Custom fine-tuned weights at models/best.pt (highest accuracy)
+        2. Open-vocabulary YOLO-World v2 with all 9 threats + hard-negative distractors
+        3. Upgraded medium YOLO fallback (yolo26m.pt / yolo11m.pt)
+        """
+        if self.is_custom_model:
+            logger.info("Loading custom trained model '%s' on device '%s'...", self.model_path, self.device)
             self.yolo_model = YOLO(self.model_path)
-        except Exception as exc:
-            raise RuntimeError(
-                f"Failed to load YOLO model '{self.model_path}'. "
-                f"Ensure the weights exist locally or an internet connection is available "
-                f"for automatic download. Original error: {exc}"
-            ) from exc
+            self.is_open_vocab_active = False
+        elif self.use_open_vocab and YOLOWorld is not None:
+            try:
+                vocab_classes = list(config.PROMPT_TO_CANONICAL_THREAT.keys()) + list(
+                    config.OPEN_VOCAB_DISTRACTOR_CLASSES
+                )
+                logger.info(
+                    "Loading open-vocabulary YOLO-World '%s' with %d threat + distractor prompts on '%s'...",
+                    config.OPEN_VOCAB_MODEL_NAME,
+                    len(vocab_classes),
+                    self.device,
+                )
+                world_model = YOLOWorld(config.OPEN_VOCAB_MODEL_NAME)
+                world_model.set_classes(vocab_classes)
+                self.yolo_model = world_model
+                self.model_path = config.OPEN_VOCAB_MODEL_NAME
+                self.is_open_vocab_active = True
+            except Exception as exc:
+                logger.warning(
+                    "Open-vocabulary YOLO-World unavailable (%s). "
+                    "Tip: run 'pip install git+https://github.com/ultralytics/CLIP.git' to enable "
+                    "zero-shot gun/fire/smoke/eyeglasses filtering. Falling back to '%s'.",
+                    exc,
+                    self.model_path,
+                )
+                self._load_standard_fallback()
+        else:
+            self._load_standard_fallback()
 
         if self.use_sahi:
             self._init_sahi_model()
+
+    def _load_standard_fallback(self) -> None:
+        """Load the standard fallback YOLO weights with safe secondary fallbacks."""
+        candidates = [self.model_path]
+        for alt in ("yolo11m.pt", "yolo26n.pt"):
+            if alt not in candidates:
+                candidates.append(alt)
+
+        last_exc: Exception | None = None
+        for candidate in candidates:
+            try:
+                logger.info("Loading fallback YOLO model '%s' on device '%s'...", candidate, self.device)
+                self.yolo_model = YOLO(candidate)
+                self.model_path = candidate
+                self.is_open_vocab_active = False
+                return
+            except Exception as exc:
+                last_exc = exc
+                logger.warning("Could not load '%s' (%s); trying next fallback...", candidate, exc)
+
+        raise RuntimeError(
+            f"Failed to load any YOLO model ({candidates}). "
+            f"Ensure weights exist locally or an internet connection is available. Original error: {last_exc}"
+        ) from last_exc
 
     def _init_sahi_model(self) -> None:
         """Initialize the SAHI AutoDetectionModel wrapper for sliced inference."""
@@ -200,12 +300,81 @@ class ThreatDetectorEngine:
             self.use_sahi = False
         return self.use_sahi
 
+    def _filter_false_positives(
+        self,
+        raw_detections: list[Detection],
+        frame_shape: tuple[int, ...],
+    ) -> list[Detection]:
+        """
+        Reduce false alarms by:
+        1. Enforcing per-class minimum confidence thresholds (e.g. stricter scissors threshold).
+        2. Filtering implausibly tiny or full-frame boxes.
+        3. Suppressing threats overlapped by hard-negative distractors (e.g. eyeglasses, phones).
+        4. Resolving overlapping knife vs. scissors ambiguity on the same object.
+        """
+        frame_h, frame_w = frame_shape[:2]
+        frame_area = max(1, frame_h * frame_w)
+        distractor_set = {
+            normalize_threat_label(lbl) for lbl in config.OPEN_VOCAB_DISTRACTOR_CLASSES
+        }
+
+        non_threats = [d for d in raw_detections if not d.is_threat]
+        distractors = [d for d in non_threats if d.label in distractor_set and d.label != "person"]
+        candidate_threats: list[Detection] = []
+
+        for det in raw_detections:
+            if not det.is_threat:
+                continue
+
+            min_conf = max(
+                self.confidence_threshold,
+                config.CLASS_CONFIDENCE_THRESHOLDS.get(det.label, self.confidence_threshold),
+            )
+            if det.confidence < min_conf:
+                continue
+
+            x1, y1, x2, y2 = det.bbox
+            box_area = max(0, x2 - x1) * max(0, y2 - y1)
+            area_ratio = box_area / frame_area
+            if area_ratio < config.MIN_THREAT_BOX_AREA_RATIO or area_ratio > config.MAX_THREAT_BOX_AREA_RATIO:
+                continue
+
+            # Suppress if an overlapping everyday distractor (e.g. eyeglasses) explains the box
+            suppressed = False
+            for dist in distractors:
+                iou = compute_iou(det.bbox, dist.bbox)
+                if iou >= config.DISTRACTOR_IOU_SUPPRESSION_THRESHOLD and dist.confidence >= det.confidence * 0.70:
+                    suppressed = True
+                    break
+            if not suppressed:
+                candidate_threats.append(det)
+
+        # Cross-class disambiguation for overlapping weapon detections (e.g. knife vs scissors)
+        final_threats: list[Detection] = []
+        sorted_threats = sorted(candidate_threats, key=lambda d: d.confidence, reverse=True)
+        for det in sorted_threats:
+            conflict = False
+            for kept_idx, kept in enumerate(final_threats):
+                if compute_iou(det.bbox, kept.bbox) >= 0.50:
+                    # Prefer knife over scissors if their confidences are very close
+                    if det.label == "knife" and kept.label == "scissors" and det.confidence >= kept.confidence - 0.08:
+                        final_threats[kept_idx] = det
+                    conflict = True
+                    break
+            if not conflict:
+                final_threats.append(det)
+
+        return final_threats + non_threats
+
     def _predict_standard_yolo(self, frame: np.ndarray) -> list[Detection]:
         assert self.yolo_model is not None
+        # Query slightly below base threshold so distractors can participate in IoU suppression
+        query_conf = max(0.20, min(self.confidence_threshold, 0.35))
         try:
             results = self.yolo_model.predict(
                 source=frame,
-                conf=self.confidence_threshold,
+                conf=query_conf,
+                imgsz=self.imgsz,
                 device=self.device,
                 verbose=False,
             )
@@ -215,40 +384,44 @@ class ThreatDetectorEngine:
                 self.device = "cpu"
                 results = self.yolo_model.predict(
                     source=frame,
-                    conf=self.confidence_threshold,
+                    conf=query_conf,
+                    imgsz=self.imgsz,
                     device="cpu",
                     verbose=False,
                 )
             else:
                 raise
 
-        detections: list[Detection] = []
+        raw_detections: list[Detection] = []
         if not results:
-            return detections
+            return raw_detections
 
         result = results[0]
         names = result.names or {}
         if result.boxes is None:
-            return detections
+            return raw_detections
 
         for box in result.boxes:
             cls_idx = int(box.cls[0].item())
             conf = float(box.conf[0].item())
             raw_label = str(names.get(cls_idx, f"class_{cls_idx}"))
-            normalized = normalize_threat_label(raw_label)
+            canonical_label, threat = map_raw_label(raw_label)
+            if not threat and conf < self.confidence_threshold and canonical_label not in {
+                normalize_threat_label(lbl) for lbl in config.OPEN_VOCAB_DISTRACTOR_CLASSES
+            }:
+                continue
             x1, y1, x2, y2 = [int(round(v)) for v in box.xyxy[0].tolist()]
-            threat = is_monitored_threat(normalized)
-            dept = resolve_department(normalized) if threat else config.DEFAULT_DEPARTMENT
-            detections.append(
+            dept = resolve_department(canonical_label) if threat else config.DEFAULT_DEPARTMENT
+            raw_detections.append(
                 Detection(
-                    label=normalized,
+                    label=canonical_label,
                     confidence=conf,
                     bbox=(x1, y1, x2, y2),
                     department=dept,
                     is_threat=threat,
                 )
             )
-        return detections
+        return self._filter_false_positives(raw_detections, frame.shape)
 
     def _predict_sahi(self, frame: np.ndarray) -> list[Detection]:
         if self.sahi_model is None:
@@ -270,29 +443,28 @@ class ThreatDetectorEngine:
             verbose=0,
         )
 
-        detections: list[Detection] = []
+        raw_detections: list[Detection] = []
         for obj in sahi_result.object_prediction_list:
             conf = float(obj.score.value)
-            if conf < self.confidence_threshold:
+            if conf < max(0.25, self.confidence_threshold - 0.15):
                 continue
-            normalized = normalize_threat_label(str(obj.category.name))
+            canonical_label, threat = map_raw_label(str(obj.category.name))
             x1, y1, x2, y2 = [int(round(v)) for v in obj.bbox.to_xyxy()]
-            threat = is_monitored_threat(normalized)
-            dept = resolve_department(normalized) if threat else config.DEFAULT_DEPARTMENT
-            detections.append(
+            dept = resolve_department(canonical_label) if threat else config.DEFAULT_DEPARTMENT
+            raw_detections.append(
                 Detection(
-                    label=normalized,
+                    label=canonical_label,
                     confidence=conf,
                     bbox=(x1, y1, x2, y2),
                     department=dept,
                     is_threat=threat,
                 )
             )
-        return detections
+        return self._filter_false_positives(raw_detections, frame.shape)
 
     def detect_frame(self, frame: np.ndarray) -> list[Detection]:
-        """Run either SAHI sliced inference or standard YOLO inference on one BGR frame."""
-        if self.use_sahi:
+        """Run either SAHI sliced inference or standard/open-vocab YOLO inference on one BGR frame."""
+        if self.use_sahi and not self.is_open_vocab_active:
             return self._predict_sahi(frame)
         return self._predict_standard_yolo(frame)
 
@@ -683,6 +855,17 @@ def parse_args() -> argparse.Namespace:
         help="Enable SAHI sliced inference for small objects in crowded frames.",
     )
     parser.add_argument(
+        "--no-open-vocab",
+        action="store_true",
+        help="Disable YOLO-World v2 open-vocabulary mode and use standard YOLO weights.",
+    )
+    parser.add_argument(
+        "--imgsz",
+        type=int,
+        default=config.INFERENCE_IMGSZ,
+        help="Inference image resolution (e.g. 640 or 960 for small weapons).",
+    )
+    parser.add_argument(
         "--live-alerts",
         "--live-telegram",
         dest="live_alerts",
@@ -703,6 +886,8 @@ def main() -> None:
         persistence_frames=args.persistence,
         cooldown_seconds=args.cooldown,
         use_sahi=args.sahi,
+        use_open_vocab=False if args.no_open_vocab else config.USE_OPEN_VOCAB,
+        imgsz=args.imgsz,
         dry_run_alerts=dry_run,
     )
     engine.run_live(source=source)

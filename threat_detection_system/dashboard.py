@@ -115,10 +115,15 @@ st.sidebar.title("Command Controls")
 
 active_device = config.get_compute_device().upper()
 model_path, is_custom = config.resolve_model_path()
+if is_custom:
+    model_badge = f"{Path(model_path).name} (Custom Trained)"
+elif config.USE_OPEN_VOCAB:
+    model_badge = f"{config.OPEN_VOCAB_MODEL_NAME} (Open-Vocab 9-Class)"
+else:
+    model_badge = f"{Path(model_path).name} (Medium Fallback)"
 gmail_configured = bool(config.SMTP_SENDER_EMAIL and config.SMTP_APP_PASSWORD)
 st.sidebar.caption(
-    f"Compute Device: **{active_device}** | Model: **{Path(model_path).name}** "
-    f"({'Custom' if is_custom else 'Fallback'})\n\n"
+    f"Compute Device: **{active_device}** | Model: **{model_badge}**\n\n"
     f"Gmail SMTP: **{'CONFIGURED' if gmail_configured else 'DRY_RUN FALLBACK'}**"
 )
 
