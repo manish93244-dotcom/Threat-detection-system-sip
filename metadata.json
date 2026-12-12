@@ -1,0 +1,6 @@
+{
+  "name": "SentinelWatch — Automated Public-Space Threat Detection System",
+  "description": "Apple Silicon MPS-accelerated YOLO/SAHI public-space threat detection, multi-department alert routing, SQLite incident ledger, and Streamlit command center.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
