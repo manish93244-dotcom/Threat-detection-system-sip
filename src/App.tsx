@@ -1,3 +1,4 @@
+python -c "import torch; print(torch.__version__)"
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Download } from 'lucide-react';
 import {
