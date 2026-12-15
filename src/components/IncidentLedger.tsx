@@ -1,8 +1,9 @@
 import React, { useMemo, useState } from 'react';
-import { Download, Eye, RefreshCw, Search, X } from 'lucide-react';
+import { Download, Eye, Mail, RefreshCw, Search, X } from 'lucide-react';
 import {
   DEPARTMENT_ACCENTS,
   filterIncidents,
+  formatSecurityAlertEmailPreview,
   formatTerminalDispatchLog,
   formatThreatLabel,
   type IncidentFilters,
@@ -12,6 +13,7 @@ import { downloadTextFile } from '../lib/pythonFiles';
 
 interface IncidentLedgerProps {
   incidents: IncidentRecord[];
+  senderEmail: string;
   autoRefresh: boolean;
   onToggleAutoRefresh: () => void;
   lastRefreshedLabel: string;
@@ -20,6 +22,7 @@ interface IncidentLedgerProps {
 
 export const IncidentLedger: React.FC<IncidentLedgerProps> = ({
   incidents,
+  senderEmail,
   autoRefresh,
   onToggleAutoRefresh,
   lastRefreshedLabel,
@@ -74,6 +77,8 @@ export const IncidentLedger: React.FC<IncidentLedgerProps> = ({
       'threat_type',
       'confidence',
       'department',
+      'email_recipient',
+      'email_status',
       'snapshot_path',
       'dispatch_status',
       'inference_mode',
@@ -87,14 +92,24 @@ export const IncidentLedger: React.FC<IncidentLedgerProps> = ({
         inc.threatType,
         inc.confidence.toFixed(4),
         `"${inc.department}"`,
+        `"${inc.emailRecipient}"`,
+        inc.emailStatus,
         `"evidence_snapshots/${inc.snapshotFilename}"`,
         inc.dispatchStatus,
         inc.inferenceMode,
         inc.device,
       ].join(','),
     );
-    downloadTextFile('incidents_export.csv', [header.join(','), ...rows].join('\n'), 'text/csv;charset=utf-8');
+    downloadTextFile(
+      'incidents_export.csv',
+      [header.join(','), ...rows].join('\n'),
+      'text/csv;charset=utf-8',
+    );
   };
+
+  const emailPreview = selectedIncident
+    ? formatSecurityAlertEmailPreview(selectedIncident, senderEmail)
+    : null;
 
   return (
     <section
@@ -158,7 +173,7 @@ export const IncidentLedger: React.FC<IncidentLedgerProps> = ({
             type="text"
             value={filters.searchQuery}
             onChange={(e) => setFilters((f) => ({ ...f, searchQuery: e.target.value }))}
-            placeholder="Search threat, zone, ID..."
+            placeholder="Search threat, zone, email..."
             className="w-full pl-8 pr-3 py-1.5 text-xs bg-white border border-slate-300 rounded-md text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-slate-900/15 focus:border-slate-500"
           />
         </div>
@@ -273,11 +288,11 @@ export const IncidentLedger: React.FC<IncidentLedgerProps> = ({
                 <th className="py-2.5 px-4">ID</th>
                 <th className="py-2.5 px-4">Timestamp</th>
                 <th className="py-2.5 px-4">Threat</th>
-                <th className="py-2.5 px-4 text-right">Confidence</th>
+                <th className="py-2.5 px-4 text-right">Conf</th>
                 <th className="py-2.5 px-4">Routed Department</th>
-                <th className="py-2.5 px-4">Camera Zone</th>
-                <th className="py-2.5 px-4">Engine</th>
-                <th className="py-2.5 px-4">Status</th>
+                <th className="py-2.5 px-4">Department Gmail</th>
+                <th className="py-2.5 px-4">Email Status</th>
+                <th className="py-2.5 px-4">Zone</th>
                 <th className="py-2.5 px-4 text-right">Evidence</th>
               </tr>
             </thead>
@@ -285,10 +300,7 @@ export const IncidentLedger: React.FC<IncidentLedgerProps> = ({
               {filtered.map((inc) => {
                 const deptStyle = DEPARTMENT_ACCENTS[inc.department];
                 return (
-                  <tr
-                    key={inc.id}
-                    className="hover:bg-slate-50 transition-colors"
-                  >
+                  <tr key={inc.id} className="hover:bg-slate-50 transition-colors">
                     <td className="py-2.5 px-4 font-mono text-slate-600 tabular-nums whitespace-nowrap">
                       #{inc.id}
                     </td>
@@ -304,14 +316,14 @@ export const IncidentLedger: React.FC<IncidentLedgerProps> = ({
                     <td className={`py-2.5 px-4 font-medium whitespace-nowrap ${deptStyle.textClass}`}>
                       {inc.department}
                     </td>
-                    <td className="py-2.5 px-4 text-slate-700 whitespace-nowrap">
-                      {inc.cameraZone}
-                    </td>
-                    <td className="py-2.5 px-4 font-mono text-slate-500 whitespace-nowrap">
-                      {inc.inferenceMode} / {inc.device}
+                    <td className="py-2.5 px-4 font-mono text-slate-700 whitespace-nowrap">
+                      {inc.emailRecipient}
                     </td>
                     <td className="py-2.5 px-4 font-mono text-slate-700 whitespace-nowrap">
-                      {inc.dispatchStatus}
+                      {inc.emailStatus}
+                    </td>
+                    <td className="py-2.5 px-4 text-slate-700 whitespace-nowrap">
+                      {inc.cameraZone}
                     </td>
                     <td className="py-2.5 px-4 text-right whitespace-nowrap">
                       <button
@@ -332,8 +344,8 @@ export const IncidentLedger: React.FC<IncidentLedgerProps> = ({
         </div>
       )}
 
-      {/* Evidence Snapshot & Telegram Dry-Run Inspector Modal */}
-      {selectedIncident && (
+      {/* Evidence Snapshot & Automated Security Alert Email Inspector Modal */}
+      {selectedIncident && emailPreview && (
         <div
           role="dialog"
           aria-modal="true"
@@ -391,10 +403,44 @@ export const IncidentLedger: React.FC<IncidentLedgerProps> = ({
                 )}
               </div>
 
-              {/* Formatted Terminal / Telegram Dispatch Output */}
+              {/* Automated Gmail Security Alert Preview */}
+              <div className="border border-slate-200 rounded-md overflow-hidden">
+                <div className="flex items-center justify-between px-3.5 py-2.5 bg-slate-50 border-b border-slate-200">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-900">
+                    <Mail className="w-3.5 h-3.5 text-red-700" aria-hidden="true" />
+                    <span>Automated Gmail Security Alert ({selectedIncident.emailStatus})</span>
+                  </span>
+                  <span className="font-mono text-[11px] text-slate-500">
+                    {emailPreview.priority}
+                  </span>
+                </div>
+                <div className="p-3.5 text-xs space-y-1.5 bg-white">
+                  <div className="grid grid-cols-12 gap-2">
+                    <span className="col-span-2 text-slate-500 font-medium">From</span>
+                    <span className="col-span-10 font-mono text-slate-900">{emailPreview.from}</span>
+                  </div>
+                  <div className="grid grid-cols-12 gap-2">
+                    <span className="col-span-2 text-slate-500 font-medium">To</span>
+                    <span className="col-span-10 font-mono font-semibold text-slate-900">{emailPreview.to}</span>
+                  </div>
+                  <div className="grid grid-cols-12 gap-2">
+                    <span className="col-span-2 text-slate-500 font-medium">Subject</span>
+                    <span className="col-span-10 font-medium text-red-700">{emailPreview.subject}</span>
+                  </div>
+                  <div className="grid grid-cols-12 gap-2">
+                    <span className="col-span-2 text-slate-500 font-medium">Attach</span>
+                    <span className="col-span-10 font-mono text-slate-600">{emailPreview.attachment}</span>
+                  </div>
+                </div>
+                <pre className="bg-slate-900 text-slate-100 font-mono text-[11px] leading-relaxed p-3.5 overflow-x-auto border-t border-slate-200">
+                  {emailPreview.body}
+                </pre>
+              </div>
+
+              {/* Formatted Terminal Dispatch Output */}
               <div>
                 <h4 className="text-xs font-semibold text-slate-700 mb-1.5">
-                  Formatted Terminal & Telegram Dispatch Record
+                  Terminal Dispatch Record
                 </h4>
                 <pre className="bg-slate-900 text-slate-100 font-mono text-[11px] leading-relaxed p-3.5 rounded-md overflow-x-auto">
                   {formatTerminalDispatchLog(selectedIncident)}

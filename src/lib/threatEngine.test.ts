@@ -5,10 +5,14 @@ import {
   computeKpis,
   createInitialTrackerState,
   DEFAULT_CONFIG,
+  DEFAULT_DEPARTMENT_EMAILS,
   evaluateFrameDetections,
   filterIncidents,
+  formatSecurityAlertEmailPreview,
   getCooldownRemainingSec,
+  isValidEmail,
   resolveDepartment,
+  resolveDepartmentEmail,
   SEED_INCIDENTS,
   type FrameDetection,
 } from './threatEngine';
@@ -27,6 +31,31 @@ test('resolveDepartment routes all required threat classes to exact agencies', (
   assert.equal(resolveDepartment('unknown_object'), 'Central Security Command');
 });
 
+test('department Gmail routing and email format validation work cleanly', () => {
+  assert.equal(
+    resolveDepartmentEmail('Police & Armed Security', DEFAULT_DEPARTMENT_EMAILS),
+    'police.security.alerts@gmail.com',
+  );
+  assert.equal(
+    resolveDepartmentEmail('Fire & Rescue Brigade', {
+      ...DEFAULT_DEPARTMENT_EMAILS,
+      'Fire & Rescue Brigade': 'city.fire.ops@gmail.com',
+    }),
+    'city.fire.ops@gmail.com',
+  );
+
+  assert.equal(isValidEmail('manish.alerts@gmail.com'), true);
+  assert.equal(isValidEmail('invalid-email'), false);
+  assert.equal(isValidEmail('missing@domain'), false);
+  assert.equal(isValidEmail(''), false);
+
+  const preview = formatSecurityAlertEmailPreview(SEED_INCIDENTS[0], 'sender.ops@gmail.com');
+  assert.equal(preview.from, 'sender.ops@gmail.com');
+  assert.equal(preview.to, 'police.security.alerts@gmail.com');
+  assert.match(preview.subject, /\[SECURITY ALERT #104\] KNIFE Detected/);
+  assert.match(preview.body, /Police & Armed Security/);
+});
+
 test('temporal persistence requires N consecutive frames and resets on dropped frame', () => {
   const cfg = { confidenceThreshold: 0.45, persistenceFrames: 3, alertCooldownSeconds: 30 };
   const knifeDet: FrameDetection[] = [
@@ -41,22 +70,18 @@ test('temporal persistence requires N consecutive frames and resets on dropped f
   ];
 
   let state = createInitialTrackerState();
-  // Frame 1: streak 1 -> no alert
   let out = evaluateFrameDetections(state, knifeDet, cfg, 1000);
   assert.equal(out.triggered.length, 0);
   assert.equal(out.nextState.streaks.knife, 1);
 
-  // Frame 2: streak 2 -> no alert
   out = evaluateFrameDetections(out.nextState, knifeDet, cfg, 1100);
   assert.equal(out.triggered.length, 0);
   assert.equal(out.nextState.streaks.knife, 2);
 
-  // Frame 3: empty frame -> streak resets to 0
   out = evaluateFrameDetections(out.nextState, [], cfg, 1200);
   assert.equal(out.triggered.length, 0);
   assert.equal(out.nextState.streaks.knife, 0);
 
-  // Frames 4, 5, 6 -> triggers on 3rd consecutive frame
   state = out.nextState;
   out = evaluateFrameDetections(state, knifeDet, cfg, 1300);
   assert.equal(out.triggered.length, 0);
@@ -91,21 +116,17 @@ test('per-class cooldown blocks duplicate alerts while allowing distinct threat 
     },
   ];
 
-  // Trigger fire at t=10_000ms
   let out = evaluateFrameDetections(createInitialTrackerState(), fireDet, cfg, 10_000);
   assert.equal(out.triggered.length, 1);
 
-  // Still in cooldown at t=25_000ms (15s remaining)
   assert.equal(getCooldownRemainingSec(out.nextState, 'fire', 30, 25_000), 15);
   out = evaluateFrameDetections(out.nextState, fireDet, cfg, 25_000);
   assert.equal(out.triggered.length, 0);
 
-  // Distinct class unattended_bag triggers immediately at t=26_000ms
   out = evaluateFrameDetections(out.nextState, bagDet, cfg, 26_000);
   assert.equal(out.triggered.length, 1);
   assert.equal(out.triggered[0].department, 'Bomb Squad & Control Room');
 
-  // Fire triggers again once 30s elapsed (t=40_000ms)
   out = evaluateFrameDetections(out.nextState, fireDet, cfg, 40_000);
   assert.equal(out.triggered.length, 1);
   assert.equal(out.triggered[0].threatType, 'fire');
@@ -132,11 +153,13 @@ test('computeKpis and filterIncidents handle populated and empty states accurate
   assert.equal(fireOnly[0].threatType, 'smoke');
 });
 
-test('applyConfigToPythonSource reflects modified config parameters cleanly', () => {
+test('applyConfigToPythonSource reflects modified config and department Gmail addresses cleanly', () => {
   const sample = [
     'CAMERA_ZONE: str = os.getenv("CAMERA_ZONE", "Main Plaza - Gate North")',
     'CONFIDENCE_THRESHOLD: float = float(os.getenv("CONFIDENCE_THRESHOLD", "0.45"))',
     'USE_SAHI: bool = os.getenv("USE_SAHI", "false").lower() in ("1", "true", "yes")',
+    'SMTP_SENDER_EMAIL: str = os.getenv("SMTP_SENDER_EMAIL", "")',
+    '"Police & Armed Security": os.getenv("POLICE_ALERT_EMAIL", "police.security.alerts@gmail.com")',
   ].join('\n');
 
   const updated = applyConfigToPythonSource(sample, {
@@ -144,9 +167,16 @@ test('applyConfigToPythonSource reflects modified config parameters cleanly', ()
     cameraZone: 'Terminal 2 Security Gate',
     confidenceThreshold: 0.62,
     useSahi: true,
+    senderEmail: 'campus.alerts@gmail.com',
+    departmentEmails: {
+      ...DEFAULT_DEPARTMENT_EMAILS,
+      'Police & Armed Security': 'campus.police.desk@gmail.com',
+    },
   });
 
   assert.match(updated, /Terminal 2 Security Gate/);
   assert.match(updated, /"0\.62"/);
   assert.match(updated, /"true"/);
+  assert.match(updated, /campus\.alerts@gmail\.com/);
+  assert.match(updated, /campus\.police\.desk@gmail\.com/);
 });

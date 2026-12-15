@@ -2,8 +2,9 @@
 dashboard.py
 Real-time Streamlit Command-Center Dashboard for the Automated Public-Space
 Threat Detection & Response System.
-Reads incidents.db, displays KPIs, filterable incident logs, evidence snapshots,
-auto-refresh controls, and interactive test video threat detection.
+Reads incidents.db, displays KPIs, filterable incident logs with Gmail dispatch
+status, evidence snapshots, department Gmail directory, auto-refresh controls,
+and interactive test video threat detection.
 """
 
 from __future__ import annotations
@@ -12,7 +13,6 @@ import sqlite3
 import tempfile
 import time
 from pathlib import Path
-from typing import Tuple
 
 import pandas as pd
 import streamlit as st
@@ -22,7 +22,7 @@ from alert_dispatcher import AlertDispatcher
 from detector_engine import ThreatDetectorEngine
 
 # =============================================================================
-# Page Configuration & Styling
+# Page Configuration & Initialization
 # =============================================================================
 st.set_page_config(
     page_title="Public-Space Threat Command Center",
@@ -31,7 +31,6 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-# Ensure directories and SQLite schema exist on first launch
 config.ensure_directories()
 AlertDispatcher(db_path=config.DB_PATH, evidence_dir=config.EVIDENCE_DIR).init_db()
 
@@ -52,6 +51,8 @@ def load_incidents_df(db_path: Path = config.DB_PATH) -> pd.DataFrame:
         "dispatch_status",
         "inference_mode",
         "device",
+        "email_recipient",
+        "email_status",
     ]
     if not db_path.is_file():
         return pd.DataFrame(columns=columns)
@@ -61,7 +62,8 @@ def load_incidents_df(db_path: Path = config.DB_PATH) -> pd.DataFrame:
             df = pd.read_sql_query(
                 """
                 SELECT id, timestamp, camera_zone, threat_type, confidence,
-                       department, snapshot_path, dispatch_status, inference_mode, device
+                       department, snapshot_path, dispatch_status, inference_mode,
+                       device, email_recipient, email_status
                 FROM incidents
                 ORDER BY id DESC;
                 """,
@@ -99,7 +101,7 @@ def get_cached_engine(
     )
 
 
-def compute_kpis(df: pd.DataFrame) -> Tuple[int, int, str, int]:
+def compute_kpis(df: pd.DataFrame) -> tuple[int, int, str, int]:
     """Return (total_threats, active_zones, most_frequent_threat, departments_alerted)."""
     if df.empty:
         return 0, 0, "None", 0
@@ -117,9 +119,16 @@ st.sidebar.title("Command Controls")
 
 active_device = config.get_compute_device().upper()
 model_path, is_custom = config.resolve_model_path()
+if is_custom:
+    model_badge = f"{Path(model_path).name} (Custom Trained)"
+elif config.USE_OPEN_VOCAB:
+    model_badge = f"{config.OPEN_VOCAB_MODEL_NAME} (Open-Vocab 9-Class)"
+else:
+    model_badge = f"{Path(model_path).name} (Medium Fallback)"
+gmail_configured = bool(config.SMTP_SENDER_EMAIL and config.SMTP_APP_PASSWORD)
 st.sidebar.caption(
-    f"Compute Device: **{active_device}** | Model: **{Path(model_path).name}** "
-    f"({'Custom' if is_custom else 'Fallback'})"
+    f"Compute Device: **{active_device}** | Model: **{model_badge}**\n\n"
+    f"Gmail SMTP: **{'CONFIGURED' if gmail_configured else 'DRY_RUN FALLBACK'}**"
 )
 
 st.sidebar.divider()
@@ -154,7 +163,6 @@ selected_zones = st.sidebar.multiselect(
 )
 min_conf_filter = st.sidebar.slider("Minimum Confidence", 0.0, 1.0, 0.0, 0.05)
 
-# Apply filters
 df_filtered = df_all.copy()
 if not df_filtered.empty:
     if selected_departments:
@@ -171,7 +179,7 @@ if not df_filtered.empty:
 st.title("Public-Space Threat Detection & Response Command Center")
 st.caption(
     f"SQLite Ledger: `{config.DB_PATH.name}` · Evidence Vault: `{config.EVIDENCE_DIR.name}/` · "
-    f"Dry-Run Mode: `{'ENABLED' if config.DRY_RUN_ALERTS else 'LIVE TELEGRAM'}`"
+    f"Alert Mode: `{'DRY_RUN' if config.DRY_RUN_ALERTS else 'LIVE GMAIL + TELEGRAM'}`"
 )
 
 total_threats, active_zones, most_freq_threat, depts_alerted = compute_kpis(df_filtered)
@@ -187,8 +195,13 @@ st.divider()
 # =============================================================================
 # Main Workspace Tabs
 # =============================================================================
-tab_incidents, tab_evidence, tab_video = st.tabs(
-    ["Incident Log & Analytics", "Evidence Snapshots", "Upload & Analyze Test Video"]
+tab_incidents, tab_evidence, tab_video, tab_gmail = st.tabs(
+    [
+        "Incident Log & Analytics",
+        "Evidence Snapshots",
+        "Upload & Analyze Test Video",
+        "Department Gmail Routing",
+    ]
 )
 
 # --- Tab 1: Incident Log & Analytics ---
@@ -221,9 +234,10 @@ with tab_incidents:
                     "threat_type",
                     "confidence",
                     "department",
+                    "email_recipient",
+                    "email_status",
                     "inference_mode",
                     "device",
-                    "dispatch_status",
                 ]
             ],
             use_container_width=True,
@@ -259,8 +273,8 @@ with tab_evidence:
                 st.markdown(
                     f"**#{row['id']} · {str(row['threat_type']).upper()} ({row['confidence'] * 100:.1f}%)**  \n"
                     f"Agency: `{row['department']}`  \n"
-                    f"Zone: {row['camera_zone']}  \n"
-                    f"Time: {row['timestamp']} · Status: `{row['dispatch_status']}`"
+                    f"Email: `{row['email_recipient'] or 'N/A'}` (`{row['email_status']}`)  \n"
+                    f"Zone: {row['camera_zone']} · {row['timestamp']}"
                 )
 
 # --- Tab 3: Upload & Run Test Video ---
@@ -268,8 +282,8 @@ with tab_video:
     st.subheader("Run Detection on a Test Video")
     st.write(
         "Upload an MP4, MOV, or AVI clip to run the full YOLO/SAHI pipeline, "
-        "apply temporal persistence and cooldown filters, log detections to SQLite, "
-        "and preview the annotated output video."
+        "apply temporal persistence and cooldown filters, dispatch Gmail security alerts, "
+        "log detections to SQLite, and preview the annotated output video."
     )
 
     cfg_col1, cfg_col2, cfg_col3 = st.columns(3)
@@ -285,6 +299,7 @@ with tab_video:
         )
     with cfg_col3:
         test_use_sahi = st.toggle("Enable SAHI Sliced Inference", value=bool(config.USE_SAHI))
+<<<<<<< HEAD
         test_pose_fall = st.toggle(
             "Enable Pose Fall Detection", value=bool(config.ENABLE_POSE_FALL_DETECTION)
         )
@@ -292,6 +307,9 @@ with tab_video:
             "Show Non-Threat Boxes", value=bool(config.SHOW_NON_THREAT_BOXES)
         )
         test_dry_run = st.toggle("Dry-Run Alerts (No Live Telegram)", value=bool(config.DRY_RUN_ALERTS))
+=======
+        test_dry_run = st.toggle("Dry-Run Alerts (No Live Gmail/Telegram)", value=bool(config.DRY_RUN_ALERTS))
+>>>>>>> acd2b61626d14896774dfbadc804e2b406cdc7a9
         test_stride = st.selectbox("Process Every Nth Frame", options=[1, 2, 3, 5], index=0)
 
     uploaded_file = st.file_uploader(
@@ -359,7 +377,8 @@ with tab_video:
                             "Threat": a.threat_type,
                             "Confidence": f"{a.confidence * 100:.1f}%",
                             "Department": a.department,
-                            "Status": a.dispatch_status,
+                            "Gmail Recipient": a.email_recipient,
+                            "Email Status": a.email_status,
                             "Snapshot": a.snapshot_path,
                         }
                         for a in alerts
@@ -370,6 +389,30 @@ with tab_video:
 
         except Exception as exc:
             st.error(f"Video analysis failed: {exc}")
+
+# --- Tab 4: Department Gmail Routing Directory ---
+with tab_gmail:
+    st.subheader("Automated Department Gmail Alert Directory")
+    st.write(
+        "Each verified threat automatically triggers a high-priority HTML security alert email "
+        "with the annotated CCTV evidence JPEG attached and embedded inline."
+    )
+    routing_rows = []
+    for dept, email_addr in config.DEPARTMENT_EMAILS.items():
+        classes = [k for k, v in config.DEPARTMENT_ROUTING.items() if v == dept]
+        routing_rows.append(
+            {
+                "Department": dept,
+                "Assigned Gmail Address": email_addr,
+                "Monitored Threat Classes": ", ".join(classes) if classes else "Fallback / Unmapped",
+            }
+        )
+    st.dataframe(pd.DataFrame(routing_rows), use_container_width=True, hide_index=True)
+    st.info(
+        f"SMTP Host: `{config.SMTP_HOST}:{config.SMTP_PORT}` (SSL) · "
+        f"Sender: `{config.SMTP_SENDER_EMAIL or 'Not set (export SMTP_SENDER_EMAIL)'}` · "
+        f"App Password: `{'Configured' if config.SMTP_APP_PASSWORD else 'Not set (export SMTP_APP_PASSWORD)'}`"
+    )
 
 # =============================================================================
 # Non-Blocking Auto-Refresh Trigger

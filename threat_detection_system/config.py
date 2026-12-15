@@ -2,13 +2,13 @@
 config.py
 Centralized configuration for the Automated Public-Space Threat Detection & Response System.
 Optimized for macOS Apple Silicon (PyTorch MPS) with automatic CUDA and CPU fallbacks.
+Includes Gmail SMTP security alert routing per emergency department.
 """
 
 from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Dict, Tuple, Union
 
 import torch
 
@@ -21,14 +21,25 @@ EVIDENCE_DIR: Path = BASE_DIR / "evidence_snapshots"
 DB_PATH: Path = BASE_DIR / "incidents.db"
 
 CUSTOM_MODEL_PATH: Path = MODELS_DIR / "best.pt"
+<<<<<<< HEAD
 THREAT_MODEL_PATH: Path = MODELS_DIR / "threat_yoloe26s.pt"
 POSE_MODEL_PATH: Path = MODELS_DIR / "yolo26n-pose.pt"
 FALLBACK_MODEL_NAME: str = os.getenv("FALLBACK_MODEL_NAME", "yolo26n.pt")
+=======
+
+# Open-Vocabulary YOLO-World v2 (detects all 9 threats + filters eyeglasses/phones out-of-the-box)
+USE_OPEN_VOCAB: bool = os.getenv("USE_OPEN_VOCAB", "true").lower() in ("1", "true", "yes")
+OPEN_VOCAB_MODEL_NAME: str = os.getenv("OPEN_VOCAB_MODEL_NAME", "yolov8m-worldv2.pt")
+
+# Standard YOLO fallback (upgraded from nano to medium for much higher weapon accuracy)
+FALLBACK_MODEL_NAME: str = os.getenv("FALLBACK_MODEL_NAME", "yolo26m.pt")
+INFERENCE_IMGSZ: int = int(os.getenv("INFERENCE_IMGSZ", "640"))
+>>>>>>> acd2b61626d14896774dfbadc804e2b406cdc7a9
 
 # =============================================================================
 # Video Source & Camera Zone
 # =============================================================================
-def _parse_camera_source(raw: str) -> Union[int, str]:
+def _parse_camera_source(raw: str) -> int | str:
     raw_stripped = raw.strip()
     if raw_stripped.isdigit():
         return int(raw_stripped)
@@ -36,7 +47,7 @@ def _parse_camera_source(raw: str) -> Union[int, str]:
 
 
 # 0 = default macOS webcam; can also be an RTSP URL or path to a local video file
-CAMERA_SOURCE: Union[int, str] = _parse_camera_source(os.getenv("CAMERA_SOURCE", "0"))
+CAMERA_SOURCE: int | str = _parse_camera_source(os.getenv("CAMERA_SOURCE", "0"))
 CAMERA_ZONE: str = os.getenv("CAMERA_ZONE", "Main Plaza - Gate North")
 FRAME_WIDTH: int = int(os.getenv("FRAME_WIDTH", "1280"))
 FRAME_HEIGHT: int = int(os.getenv("FRAME_HEIGHT", "720"))
@@ -44,6 +55,7 @@ FRAME_HEIGHT: int = int(os.getenv("FRAME_HEIGHT", "720"))
 # =============================================================================
 # Inference & Temporal Filtering Settings
 # =============================================================================
+<<<<<<< HEAD
 CONFIDENCE_THRESHOLD: float = float(os.getenv("CONFIDENCE_THRESHOLD", "0.25"))
 PERSISTENCE_FRAMES: int = int(os.getenv("PERSISTENCE_FRAMES", "5"))
 ALERT_COOLDOWN_SECONDS: int = int(os.getenv("ALERT_COOLDOWN_SECONDS", "30"))
@@ -60,6 +72,29 @@ UNATTENDED_BAG_FRAMES: int = int(os.getenv("UNATTENDED_BAG_FRAMES", "15"))
 
 # HUD Display Filtering (show subtle grey boxes for person/objects so tracking is visible)
 SHOW_NON_THREAT_BOXES: bool = os.getenv("SHOW_NON_THREAT_BOXES", "true").lower() in ("1", "true", "yes")
+=======
+CONFIDENCE_THRESHOLD: float = float(os.getenv("CONFIDENCE_THRESHOLD", "0.50"))
+PERSISTENCE_FRAMES: int = int(os.getenv("PERSISTENCE_FRAMES", "5"))
+ALERT_COOLDOWN_SECONDS: int = int(os.getenv("ALERT_COOLDOWN_SECONDS", "30"))
+
+# Stricter per-class confidence thresholds to reduce false positives (e.g. glasses -> scissors)
+CLASS_CONFIDENCE_THRESHOLDS: dict[str, float] = {
+    "gun": 0.50,
+    "rifle": 0.50,
+    "pistol": 0.50,
+    "knife": 0.48,
+    "scissors": 0.68,
+    "fire": 0.50,
+    "smoke": 0.52,
+    "fallen_person": 0.55,
+    "unattended_bag": 0.55,
+}
+
+# Distractor suppression & bounding-box sanity limits
+DISTRACTOR_IOU_SUPPRESSION_THRESHOLD: float = float(os.getenv("DISTRACTOR_IOU_THRESHOLD", "0.40"))
+MIN_THREAT_BOX_AREA_RATIO: float = 0.0008
+MAX_THREAT_BOX_AREA_RATIO: float = 0.75
+>>>>>>> acd2b61626d14896774dfbadc804e2b406cdc7a9
 
 # SAHI (Slicing Aided Hyper Inference) settings for small objects in crowded scenes
 USE_SAHI: bool = os.getenv("USE_SAHI", "false").lower() in ("1", "true", "yes")
@@ -69,20 +104,30 @@ SAHI_OVERLAP_HEIGHT_RATIO: float = float(os.getenv("SAHI_OVERLAP_HEIGHT_RATIO", 
 SAHI_OVERLAP_WIDTH_RATIO: float = float(os.getenv("SAHI_OVERLAP_WIDTH_RATIO", "0.2"))
 
 # =============================================================================
-# Alert Dispatch & Telegram Configuration
+# Alert Dispatch: Dry-Run, Gmail SMTP & Telegram Configuration
 # =============================================================================
 # When DRY_RUN_ALERTS is True, alerts still log to SQLite, save annotated evidence
-# snapshots, and print formatted dispatch notifications to the terminal without
-# making external Telegram API requests.
+# snapshots, and print formatted email & dispatch notifications to the terminal
+# without making external network calls.
 DRY_RUN_ALERTS: bool = os.getenv("DRY_RUN_ALERTS", "true").lower() in ("1", "true", "yes")
+
+# Gmail SMTP settings (use a 16-character Google App Password, never your account password)
+EMAIL_ALERTS_ENABLED: bool = os.getenv("EMAIL_ALERTS_ENABLED", "true").lower() in ("1", "true", "yes")
+SMTP_HOST: str = os.getenv("SMTP_HOST", "smtp.gmail.com")
+SMTP_PORT: int = int(os.getenv("SMTP_PORT", "465"))
+SMTP_SENDER_EMAIL: str = os.getenv("SMTP_SENDER_EMAIL", "")
+SMTP_APP_PASSWORD: str = os.getenv("SMTP_APP_PASSWORD", "")
+SMTP_TIMEOUT_SECONDS: int = int(os.getenv("SMTP_TIMEOUT_SECONDS", "15"))
+
+# Telegram Bot API settings (optional secondary channel)
 TELEGRAM_BOT_TOKEN: str = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID: str = os.getenv("TELEGRAM_CHAT_ID", "")
 TELEGRAM_TIMEOUT_SECONDS: int = int(os.getenv("TELEGRAM_TIMEOUT_SECONDS", "10"))
 
 # =============================================================================
-# Multi-Department Threat Routing Table
+# Multi-Department Threat Routing & Gmail Address Directory
 # =============================================================================
-DEPARTMENT_ROUTING: Dict[str, str] = {
+DEPARTMENT_ROUTING: dict[str, str] = {
     # Weapons & Armed Threats
     "gun": "Police & Armed Security",
     "rifle": "Police & Armed Security",
@@ -100,6 +145,7 @@ DEPARTMENT_ROUTING: Dict[str, str] = {
 
 DEFAULT_DEPARTMENT: str = "Central Security Command"
 
+<<<<<<< HEAD
 # Map open-vocabulary / synonym labels to canonical monitored threat names
 THREAT_LABEL_ALIASES: Dict[str, str] = {
     "handgun": "gun",
@@ -125,10 +171,72 @@ THREAT_LABEL_ALIASES: Dict[str, str] = {
     "medical_emergency": "fallen_person",
     "abandoned_bag": "unattended_bag",
     "suspicious_bag": "unattended_bag",
+=======
+# Canonical 9 threat classes for custom training (train_threat_model.py)
+THREAT_CLASSES: list[str] = [
+    "gun",
+    "rifle",
+    "pistol",
+    "knife",
+    "scissors",
+    "fire",
+    "smoke",
+    "fallen_person",
+    "unattended_bag",
+]
+
+# Open-vocabulary prompts mapped to canonical threat classes (used by YOLO-World v2)
+PROMPT_TO_CANONICAL_THREAT: dict[str, str] = {
+    "gun": "gun",
+    "firearm": "gun",
+    "rifle": "rifle",
+    "pistol": "pistol",
+    "handgun": "pistol",
+    "knife": "knife",
+    "kitchen knife": "knife",
+    "sharp blade": "knife",
+    "scissors": "scissors",
+    "fire": "fire",
+    "flames": "fire",
+    "smoke": "smoke",
+    "fallen person": "fallen_person",
+    "person lying on floor": "fallen_person",
+    "unattended bag": "unattended_bag",
+    "abandoned backpack": "unattended_bag",
+}
+
+# Hard-negative distractor classes so everyday items are NOT misclassified as weapons
+OPEN_VOCAB_DISTRACTOR_CLASSES: list[str] = [
+    "eyeglasses",
+    "glasses",
+    "sunglasses",
+    "cell phone",
+    "smartphone",
+    "pen",
+    "remote control",
+    "water bottle",
+    "cup",
+    "wallet",
+    "keys",
+    "headphones",
+    "ceiling fan",
+    "person",
+    "laptop",
+]
+
+# Replace each placeholder Gmail below (or set the corresponding environment variable)
+# with the real department Gmail inbox that should receive automated security alerts.
+DEPARTMENT_EMAILS: dict[str, str] = {
+    "Police & Armed Security": os.getenv("POLICE_ALERT_EMAIL", "police.security.alerts@gmail.com"),
+    "Fire & Rescue Brigade": os.getenv("FIRE_ALERT_EMAIL", "fire.rescue.alerts@gmail.com"),
+    "Medical & Ambulance Unit": os.getenv("MEDICAL_ALERT_EMAIL", "medical.ambulance.alerts@gmail.com"),
+    "Bomb Squad & Control Room": os.getenv("BOMB_SQUAD_ALERT_EMAIL", "bombsquad.control.alerts@gmail.com"),
+    "Central Security Command": os.getenv("CENTRAL_ALERT_EMAIL", "central.security.alerts@gmail.com"),
+>>>>>>> acd2b61626d14896774dfbadc804e2b406cdc7a9
 }
 
 # BGR color palette for OpenCV tactical HUD bounding boxes per agency
-DEPARTMENT_COLORS_BGR: Dict[str, Tuple[int, int, int]] = {
+DEPARTMENT_COLORS_BGR: dict[str, tuple[int, int, int]] = {
     "Police & Armed Security": (45, 45, 235),     # Crimson Red
     "Fire & Rescue Brigade": (20, 115, 245),      # Signal Orange
     "Medical & Ambulance Unit": (230, 145, 30),   # Medical Blue
@@ -160,7 +268,7 @@ def get_compute_device() -> str:
     return "cpu"
 
 
-def resolve_model_path() -> Tuple[str, bool]:
+def resolve_model_path() -> tuple[str, bool]:
     """
     Return (model_path_or_name, is_custom_model).
     Priority:
