@@ -75,7 +75,7 @@ def load_incidents_df(db_path: Path = config.DB_PATH) -> pd.DataFrame:
         return pd.DataFrame(columns=columns)
 
 
-@st.cache_resource(show_spinner="Initializing YOLO detection engine...")
+@st.cache_resource(show_spinner="Initializing YOLO threat & pose detection engines...")
 def get_cached_engine(
     camera_zone: str,
     conf: float,
@@ -83,6 +83,8 @@ def get_cached_engine(
     cooldown: float,
     use_sahi: bool,
     dry_run: bool,
+    enable_pose_fall: bool,
+    show_non_threat_boxes: bool,
 ) -> ThreatDetectorEngine:
     """Cache the loaded model weights across Streamlit reruns for fast video tests."""
     return ThreatDetectorEngine(
@@ -92,6 +94,8 @@ def get_cached_engine(
         cooldown_seconds=cooldown,
         use_sahi=use_sahi,
         dry_run_alerts=dry_run,
+        enable_pose_fall=enable_pose_fall,
+        show_non_threat_boxes=show_non_threat_boxes,
     )
 
 
@@ -281,6 +285,12 @@ with tab_video:
         )
     with cfg_col3:
         test_use_sahi = st.toggle("Enable SAHI Sliced Inference", value=bool(config.USE_SAHI))
+        test_pose_fall = st.toggle(
+            "Enable Pose Fall Detection", value=bool(config.ENABLE_POSE_FALL_DETECTION)
+        )
+        test_show_non_threat = st.toggle(
+            "Show Non-Threat Boxes", value=bool(config.SHOW_NON_THREAT_BOXES)
+        )
         test_dry_run = st.toggle("Dry-Run Alerts (No Live Telegram)", value=bool(config.DRY_RUN_ALERTS))
         test_stride = st.selectbox("Process Every Nth Frame", options=[1, 2, 3, 5], index=0)
 
@@ -308,6 +318,8 @@ with tab_video:
                     cooldown=float(test_cooldown),
                     use_sahi=bool(test_use_sahi),
                     dry_run=bool(test_dry_run),
+                    enable_pose_fall=bool(test_pose_fall),
+                    show_non_threat_boxes=bool(test_show_non_threat),
                 )
 
                 def _on_progress(current: int, total: int) -> None:

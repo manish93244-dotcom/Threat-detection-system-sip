@@ -41,8 +41,9 @@ class IncidentRecord:
 
 
 def normalize_threat_label(label: str) -> str:
-    """Normalize raw model class labels for reliable dictionary lookup."""
-    return re.sub(r"[\s\-]+", "_", label.strip().lower())
+    """Normalize raw model class labels and resolve threat aliases for reliable routing."""
+    cleaned = re.sub(r"[\s\-]+", "_", label.strip().lower())
+    return config.THREAT_LABEL_ALIASES.get(cleaned, cleaned)
 
 
 def resolve_department(threat_class: str) -> str:

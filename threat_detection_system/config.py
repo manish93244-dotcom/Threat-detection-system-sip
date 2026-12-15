@@ -21,6 +21,8 @@ EVIDENCE_DIR: Path = BASE_DIR / "evidence_snapshots"
 DB_PATH: Path = BASE_DIR / "incidents.db"
 
 CUSTOM_MODEL_PATH: Path = MODELS_DIR / "best.pt"
+THREAT_MODEL_PATH: Path = MODELS_DIR / "threat_yoloe26s.pt"
+POSE_MODEL_PATH: Path = MODELS_DIR / "yolo26n-pose.pt"
 FALLBACK_MODEL_NAME: str = os.getenv("FALLBACK_MODEL_NAME", "yolo26n.pt")
 
 # =============================================================================
@@ -42,9 +44,22 @@ FRAME_HEIGHT: int = int(os.getenv("FRAME_HEIGHT", "720"))
 # =============================================================================
 # Inference & Temporal Filtering Settings
 # =============================================================================
-CONFIDENCE_THRESHOLD: float = float(os.getenv("CONFIDENCE_THRESHOLD", "0.45"))
+CONFIDENCE_THRESHOLD: float = float(os.getenv("CONFIDENCE_THRESHOLD", "0.35"))
 PERSISTENCE_FRAMES: int = int(os.getenv("PERSISTENCE_FRAMES", "5"))
 ALERT_COOLDOWN_SECONDS: int = int(os.getenv("ALERT_COOLDOWN_SECONDS", "30"))
+
+# Pose-based Fall / Health Emergency Detection (yolo26n-pose.pt)
+ENABLE_POSE_FALL_DETECTION: bool = os.getenv("ENABLE_POSE_FALL_DETECTION", "true").lower() in ("1", "true", "yes")
+POSE_CONFIDENCE_THRESHOLD: float = float(os.getenv("POSE_CONFIDENCE_THRESHOLD", "0.40"))
+FALL_TORSO_ANGLE_DEG: float = float(os.getenv("FALL_TORSO_ANGLE_DEG", "52.0"))
+FALL_ASPECT_RATIO_THRESHOLD: float = float(os.getenv("FALL_ASPECT_RATIO_THRESHOLD", "1.15"))
+
+# Unattended Bag Detection (promotes stationary bags left without a nearby person)
+ENABLE_UNATTENDED_BAG_DETECTION: bool = os.getenv("ENABLE_UNATTENDED_BAG_DETECTION", "true").lower() in ("1", "true", "yes")
+UNATTENDED_BAG_FRAMES: int = int(os.getenv("UNATTENDED_BAG_FRAMES", "15"))
+
+# HUD Display Filtering (hide everyday distractor boxes like cell_phone by default)
+SHOW_NON_THREAT_BOXES: bool = os.getenv("SHOW_NON_THREAT_BOXES", "false").lower() in ("1", "true", "yes")
 
 # SAHI (Slicing Aided Hyper Inference) settings for small objects in crowded scenes
 USE_SAHI: bool = os.getenv("USE_SAHI", "false").lower() in ("1", "true", "yes")
@@ -85,6 +100,33 @@ DEPARTMENT_ROUTING: Dict[str, str] = {
 
 DEFAULT_DEPARTMENT: str = "Central Security Command"
 
+# Map open-vocabulary / synonym labels to canonical monitored threat names
+THREAT_LABEL_ALIASES: Dict[str, str] = {
+    "handgun": "gun",
+    "firearm": "gun",
+    "revolver": "gun",
+    "shotgun": "gun",
+    "weapon": "gun",
+    "kitchen_knife": "knife",
+    "dagger": "knife",
+    "blade": "knife",
+    "machete": "knife",
+    "flame": "fire",
+    "flames": "fire",
+    "burning": "fire",
+    "wildfire": "fire",
+    "thick_smoke": "smoke",
+    "fumes": "smoke",
+    "fallen": "fallen_person",
+    "person_fallen": "fallen_person",
+    "person_lying_on_floor": "fallen_person",
+    "collapsed_person": "fallen_person",
+    "health_emergency": "fallen_person",
+    "medical_emergency": "fallen_person",
+    "abandoned_bag": "unattended_bag",
+    "suspicious_bag": "unattended_bag",
+}
+
 # BGR color palette for OpenCV tactical HUD bounding boxes per agency
 DEPARTMENT_COLORS_BGR: Dict[str, Tuple[int, int, int]] = {
     "Police & Armed Security": (45, 45, 235),     # Crimson Red
@@ -121,10 +163,15 @@ def get_compute_device() -> str:
 def resolve_model_path() -> Tuple[str, bool]:
     """
     Return (model_path_or_name, is_custom_model).
-    Uses models/best.pt if present; otherwise falls back to yolo26n.pt.
+    Priority:
+      1. models/best.pt (user-trained custom weights)
+      2. models/threat_yoloe26s.pt (preconfigured open-vocab threat detector)
+      3. FALLBACK_MODEL_NAME (default yolo26n.pt)
     """
     if CUSTOM_MODEL_PATH.is_file():
         return str(CUSTOM_MODEL_PATH), True
+    if THREAT_MODEL_PATH.is_file():
+        return str(THREAT_MODEL_PATH), True
     return FALLBACK_MODEL_NAME, False
 
 

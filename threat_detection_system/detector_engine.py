@@ -9,12 +9,13 @@ from __future__ import annotations
 
 import argparse
 import logging
+import math
 import platform
 import time
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Deque, Dict, List, Optional, Tuple, Union
+from typing import Callable, Deque, Dict, List, Optional, Sequence, Tuple, Union
 
 import cv2
 import numpy as np
@@ -110,6 +111,185 @@ class PerClassCooldownTimer:
         self._last_alert_time.clear()
 
 
+def _bbox_iou(box_a: Tuple[int, int, int, int], box_b: Tuple[int, int, int, int]) -> float:
+    """Compute Intersection-over-Union between two (x1, y1, x2, y2) boxes."""
+    ax1, ay1, ax2, ay2 = box_a
+    bx1, by1, bx2, by2 = box_b
+    inter_x1 = max(ax1, bx1)
+    inter_y1 = max(ay1, by1)
+    inter_x2 = min(ax2, bx2)
+    inter_y2 = min(ay2, by2)
+    inter_w = max(0, inter_x2 - inter_x1)
+    inter_h = max(0, inter_y2 - inter_y1)
+    inter_area = inter_w * inter_h
+    if inter_area <= 0:
+        return 0.0
+    area_a = max(1, (ax2 - ax1) * (ay2 - ay1))
+    area_b = max(1, (bx2 - bx1) * (by2 - by1))
+    return inter_area / float(area_a + area_b - inter_area)
+
+
+def _bbox_proximity(
+    bag_box: Tuple[int, int, int, int],
+    person_box: Tuple[int, int, int, int],
+    margin_ratio: float = 0.40,
+) -> bool:
+    """Return True if a person bounding box is near or overlapping a bag bounding box."""
+    bx1, by1, bx2, by2 = bag_box
+    bw = max(1, bx2 - bx1)
+    bh = max(1, by2 - by1)
+    pad_x = int(round(bw * margin_ratio))
+    pad_y = int(round(bh * margin_ratio))
+    expanded = (bx1 - pad_x, by1 - pad_y, bx2 + pad_x, by2 + pad_y)
+    px1, py1, px2, py2 = person_box
+    return not (px2 < expanded[0] or px1 > expanded[2] or py2 < expanded[1] or py1 > expanded[3])
+
+
+def _mean_visible_point(
+    keypoints_xy: Sequence[Sequence[float]],
+    keypoints_conf: Sequence[float],
+    indices: Sequence[int],
+    min_conf: float = 0.25,
+) -> Optional[Tuple[float, float]]:
+    """Average (x, y) over keypoint indices meeting the visibility threshold."""
+    pts = [
+        (float(keypoints_xy[idx][0]), float(keypoints_xy[idx][1]))
+        for idx in indices
+        if idx < len(keypoints_xy) and idx < len(keypoints_conf) and float(keypoints_conf[idx]) >= min_conf
+    ]
+    if not pts:
+        return None
+    return (
+        sum(p[0] for p in pts) / len(pts),
+        sum(p[1] for p in pts) / len(pts),
+    )
+
+
+def is_person_fallen(
+    bbox: Tuple[int, int, int, int],
+    keypoints_xy: Sequence[Sequence[float]],
+    keypoints_conf: Sequence[float],
+    torso_angle_threshold: float = config.FALL_TORSO_ANGLE_DEG,
+    aspect_threshold: float = config.FALL_ASPECT_RATIO_THRESHOLD,
+) -> Tuple[bool, float]:
+    """
+    Evaluate COCO-17 pose keypoints and bounding box geometry to detect a fallen person.
+    Guards against false alarms from close-up seated/webcam upper-body framing by
+    requiring visible lower-body landmarks (hips, knees, or ankles).
+    """
+    x1, y1, x2, y2 = bbox
+    w = max(1, x2 - x1)
+    h = max(1, y2 - y1)
+    aspect = w / float(h)
+
+    head_pt = _mean_visible_point(keypoints_xy, keypoints_conf, (0, 1, 2, 3, 4))
+    shoulder_pt = _mean_visible_point(keypoints_xy, keypoints_conf, (5, 6))
+    hip_pt = _mean_visible_point(keypoints_xy, keypoints_conf, (11, 12))
+    leg_pt = _mean_visible_point(keypoints_xy, keypoints_conf, (13, 14, 15, 16))
+
+    # Require lower-body evidence so close-up head/shoulder shots are never misread as falls
+    if hip_pt is None and leg_pt is None:
+        return False, 0.0
+
+    torso_angle_deg: Optional[float] = None
+    if shoulder_pt is not None and hip_pt is not None:
+        dx = abs(shoulder_pt[0] - hip_pt[0])
+        dy = abs(shoulder_pt[1] - hip_pt[1])
+        torso_angle_deg = math.degrees(math.atan2(dx, max(1e-3, dy)))
+
+    body_anchor_top = head_pt or shoulder_pt
+    body_anchor_bot = leg_pt or hip_pt
+    full_body_angle_deg: Optional[float] = None
+    if body_anchor_top is not None and body_anchor_bot is not None:
+        dx = abs(body_anchor_top[0] - body_anchor_bot[0])
+        dy = abs(body_anchor_top[1] - body_anchor_bot[1])
+        full_body_angle_deg = math.degrees(math.atan2(dx, max(1e-3, dy)))
+
+    if torso_angle_deg is not None and torso_angle_deg >= torso_angle_threshold:
+        if aspect >= 0.95 or (full_body_angle_deg is not None and full_body_angle_deg >= torso_angle_threshold * 0.9):
+            score = min(0.95, 0.65 + (torso_angle_deg - torso_angle_threshold) / 100.0)
+            return True, round(score, 3)
+
+    if full_body_angle_deg is not None and full_body_angle_deg >= torso_angle_threshold and aspect >= aspect_threshold:
+        score = min(0.92, 0.62 + (full_body_angle_deg - torso_angle_threshold) / 100.0)
+        return True, round(score, 3)
+
+    if aspect >= max(1.35, aspect_threshold) and body_anchor_top is not None and hip_pt is not None:
+        # Head/shoulders nearly level with or below hips while horizontally elongated
+        if body_anchor_top[1] >= hip_pt[1] - 0.25 * h:
+            return True, min(0.88, 0.60 + (aspect - 1.35) * 0.15)
+
+    return False, 0.0
+
+
+class UnattendedBagTracker:
+    """Tracks bags across frames and flags ones left without a nearby person."""
+
+    BAG_LABELS = {"backpack", "suitcase", "handbag"}
+
+    def __init__(self, required_frames: int = config.UNATTENDED_BAG_FRAMES) -> None:
+        self.required_frames = max(1, int(required_frames))
+        self._tracks: List[Dict[str, object]] = []
+
+    def update(
+        self,
+        bag_detections: List[Detection],
+        person_boxes: List[Tuple[int, int, int, int]],
+    ) -> List[Detection]:
+        matched_indices = set()
+        promoted: List[Detection] = []
+
+        for bag in bag_detections:
+            best_idx = -1
+            best_iou = 0.25
+            for idx, track in enumerate(self._tracks):
+                if idx in matched_indices:
+                    continue
+                iou = _bbox_iou(bag.bbox, track["bbox"])  # type: ignore[arg-type]
+                if iou > best_iou:
+                    best_iou = iou
+                    best_idx = idx
+
+            has_person_nearby = any(_bbox_proximity(bag.bbox, pbox) for pbox in person_boxes)
+            if best_idx >= 0:
+                matched_indices.add(best_idx)
+                track = self._tracks[best_idx]
+                track["bbox"] = bag.bbox
+                track["missed"] = 0
+                track["streak"] = 0 if has_person_nearby else int(track["streak"]) + 1  # type: ignore[arg-type]
+            else:
+                track = {
+                    "bbox": bag.bbox,
+                    "missed": 0,
+                    "streak": 0 if has_person_nearby else 1,
+                }
+                self._tracks.append(track)
+                matched_indices.add(len(self._tracks) - 1)
+
+            if int(track["streak"]) >= self.required_frames:  # type: ignore[arg-type]
+                promoted.append(
+                    Detection(
+                        label="unattended_bag",
+                        confidence=bag.confidence,
+                        bbox=bag.bbox,
+                        department=resolve_department("unattended_bag"),
+                        is_threat=True,
+                    )
+                )
+
+        surviving: List[Dict[str, object]] = []
+        for idx, track in enumerate(self._tracks):
+            if idx not in matched_indices:
+                track["missed"] = int(track["missed"]) + 1  # type: ignore[arg-type]
+            if int(track["missed"]) <= 3:  # type: ignore[arg-type]
+                surviving.append(track)
+        self._tracks = surviving
+        return promoted
+
+    def reset(self) -> None:
+        self._tracks.clear()
+
+
 class ThreatDetectorEngine:
     """
     Modular real-time threat detection engine combining Ultralytics YOLO,
@@ -127,16 +307,23 @@ class ThreatDetectorEngine:
         dry_run_alerts: bool = config.DRY_RUN_ALERTS,
         model_path_override: Optional[str] = None,
         dispatcher: Optional[AlertDispatcher] = None,
+        enable_pose_fall: bool = config.ENABLE_POSE_FALL_DETECTION,
+        enable_unattended_bag: bool = config.ENABLE_UNATTENDED_BAG_DETECTION,
+        show_non_threat_boxes: bool = config.SHOW_NON_THREAT_BOXES,
     ) -> None:
         config.ensure_directories()
 
         self.camera_zone = camera_zone
         self.confidence_threshold = float(confidence_threshold)
         self.use_sahi = bool(use_sahi)
+        self.enable_pose_fall = bool(enable_pose_fall)
+        self.enable_unattended_bag = bool(enable_unattended_bag)
+        self.show_non_threat_boxes = bool(show_non_threat_boxes)
         self.device = config.get_compute_device()
         self.dispatcher = dispatcher or AlertDispatcher(dry_run=dry_run_alerts)
         self.persistence = TemporalPersistenceFilter(required_frames=persistence_frames)
         self.cooldown = PerClassCooldownTimer(cooldown_seconds=cooldown_seconds)
+        self.bag_tracker = UnattendedBagTracker(required_frames=config.UNATTENDED_BAG_FRAMES)
 
         if model_path_override:
             self.model_path = model_path_override
@@ -145,6 +332,7 @@ class ThreatDetectorEngine:
             self.model_path, self.is_custom_model = config.resolve_model_path()
 
         self.yolo_model: Optional[YOLO] = None
+        self.pose_model: Optional[YOLO] = None
         self.sahi_model = None
         self._active_banner_text: str = ""
         self._active_banner_color: Tuple[int, int, int] = (45, 45, 235)
@@ -153,8 +341,8 @@ class ThreatDetectorEngine:
         self._load_models()
 
     def _load_models(self) -> None:
-        """Load Ultralytics YOLO model and lazily prepare SAHI wrapper if requested."""
-        source_kind = "custom model" if self.is_custom_model else "fallback pretrained model"
+        """Load primary threat YOLO model, optional pose fall detector, and SAHI wrapper."""
+        source_kind = "threat model" if self.is_custom_model else "fallback pretrained model"
         logger.info("Loading %s '%s' on device '%s'...", source_kind, self.model_path, self.device)
         try:
             self.yolo_model = YOLO(self.model_path)
@@ -164,6 +352,19 @@ class ThreatDetectorEngine:
                 f"Ensure the weights exist locally or an internet connection is available "
                 f"for automatic download. Original error: {exc}"
             ) from exc
+
+        if self.enable_pose_fall:
+            pose_source = str(config.POSE_MODEL_PATH) if config.POSE_MODEL_PATH.is_file() else "yolo26n-pose.pt"
+            try:
+                logger.info("Loading pose fall-detection model '%s'...", pose_source)
+                self.pose_model = YOLO(pose_source)
+            except Exception as exc:
+                logger.warning(
+                    "Could not load pose fall detector '%s' (%s). Continuing without pose fall analysis.",
+                    pose_source,
+                    exc,
+                )
+                self.pose_model = None
 
         if self.use_sahi:
             self._init_sahi_model()
@@ -200,12 +401,12 @@ class ThreatDetectorEngine:
             self.use_sahi = False
         return self.use_sahi
 
-    def _predict_standard_yolo(self, frame: np.ndarray) -> List[Detection]:
-        assert self.yolo_model is not None
+    def _predict_with_mps_fallback(self, model: YOLO, frame: np.ndarray, conf: float):
+        """Run Ultralytics prediction on configured device, falling back to CPU on MPS errors."""
         try:
-            results = self.yolo_model.predict(
+            return model.predict(
                 source=frame,
-                conf=self.confidence_threshold,
+                conf=conf,
                 device=self.device,
                 verbose=False,
             )
@@ -213,14 +414,17 @@ class ThreatDetectorEngine:
             if self.device == "mps":
                 logger.warning("MPS inference error (%s); retrying on CPU.", exc)
                 self.device = "cpu"
-                results = self.yolo_model.predict(
+                return model.predict(
                     source=frame,
-                    conf=self.confidence_threshold,
+                    conf=conf,
                     device="cpu",
                     verbose=False,
                 )
-            else:
-                raise
+            raise
+
+    def _predict_standard_yolo(self, frame: np.ndarray) -> List[Detection]:
+        assert self.yolo_model is not None
+        results = self._predict_with_mps_fallback(self.yolo_model, frame, self.confidence_threshold)
 
         detections: List[Detection] = []
         if not results:
@@ -290,11 +494,86 @@ class ThreatDetectorEngine:
             )
         return detections
 
+    def _predict_pose_falls(
+        self, frame: np.ndarray
+    ) -> Tuple[List[Detection], List[Tuple[int, int, int, int]]]:
+        """
+        Run pose estimation to detect fallen people (health emergencies) and
+        collect person bounding boxes for unattended-bag proximity checks.
+        """
+        if self.pose_model is None or not self.enable_pose_fall:
+            return [], []
+
+        results = self._predict_with_mps_fallback(
+            self.pose_model, frame, config.POSE_CONFIDENCE_THRESHOLD
+        )
+        if not results:
+            return [], []
+
+        result = results[0]
+        if result.boxes is None:
+            return [], []
+
+        kpts_xy = result.keypoints.xy.cpu().numpy() if result.keypoints is not None else None
+        kpts_conf = (
+            result.keypoints.conf.cpu().numpy()
+            if result.keypoints is not None and result.keypoints.conf is not None
+            else None
+        )
+
+        fall_detections: List[Detection] = []
+        person_boxes: List[Tuple[int, int, int, int]] = []
+        for idx, box in enumerate(result.boxes):
+            x1, y1, x2, y2 = [int(round(v)) for v in box.xyxy[0].tolist()]
+            bbox = (x1, y1, x2, y2)
+            person_boxes.append(bbox)
+
+            if kpts_xy is None or kpts_conf is None or idx >= len(kpts_xy):
+                continue
+
+            fallen, fall_conf = is_person_fallen(bbox, kpts_xy[idx], kpts_conf[idx])
+            if fallen:
+                det_conf = min(0.98, max(fall_conf, float(box.conf[0].item()) * fall_conf))
+                fall_detections.append(
+                    Detection(
+                        label="fallen_person",
+                        confidence=det_conf,
+                        bbox=bbox,
+                        department=resolve_department("fallen_person"),
+                        is_threat=True,
+                    )
+                )
+
+        return fall_detections, person_boxes
+
+    @staticmethod
+    def _deduplicate_detections(detections: List[Detection], iou_threshold: float = 0.45) -> List[Detection]:
+        """Suppress duplicate overlapping detections of the same label, keeping highest confidence."""
+        ordered = sorted(detections, key=lambda d: d.confidence, reverse=True)
+        kept: List[Detection] = []
+        for candidate in ordered:
+            if any(
+                existing.label == candidate.label and _bbox_iou(existing.bbox, candidate.bbox) >= iou_threshold
+                for existing in kept
+            ):
+                continue
+            kept.append(candidate)
+        return kept
+
     def detect_frame(self, frame: np.ndarray) -> List[Detection]:
-        """Run either SAHI sliced inference or standard YOLO inference on one BGR frame."""
-        if self.use_sahi:
-            return self._predict_sahi(frame)
-        return self._predict_standard_yolo(frame)
+        """Run threat detection (YOLO/SAHI) + pose fall detection + unattended-bag check."""
+        primary = self._predict_sahi(frame) if self.use_sahi else self._predict_standard_yolo(frame)
+        fall_detections, pose_persons = self._predict_pose_falls(frame)
+
+        combined = primary + fall_detections
+        if self.enable_unattended_bag:
+            bag_detections = [
+                d for d in primary if d.label in UnattendedBagTracker.BAG_LABELS
+            ]
+            person_boxes = pose_persons + [d.bbox for d in primary if d.label == "person"]
+            combined.extend(self.bag_tracker.update(bag_detections, person_boxes))
+
+        return self._deduplicate_detections(combined)
 
     def draw_tactical_hud(
         self,
@@ -308,8 +587,11 @@ class ThreatDetectorEngine:
         height, width = annotated.shape[:2]
         now = time.monotonic() if now_monotonic is None else now_monotonic
 
-        # 1. Draw bounding boxes for monitored threats (and subtle markers for non-threats)
+        # 1. Draw bounding boxes for monitored threats (and optional non-threats)
         for det in detections:
+            if not det.is_threat and not self.show_non_threat_boxes:
+                continue
+
             x1, y1, x2, y2 = det.bbox
             x1, y1 = max(0, x1), max(0, y1)
             x2, y2 = min(width - 1, x2), min(height - 1, y2)
@@ -371,6 +653,8 @@ class ThreatDetectorEngine:
         cv2.line(annotated, (0, bar_h), (width, bar_h), (55, 70, 90), 1)
 
         mode_str = "SAHI" if self.use_sahi else "YOLO"
+        if self.pose_model is not None and self.enable_pose_fall:
+            mode_str = f"{mode_str}+POSE"
         device_str = self.device.upper()
         left_info = f"ZONE: {self.camera_zone}"
         right_info = f"DEV: {device_str}  |  MODE: {mode_str}  |  FPS: {fps:5.1f}"
@@ -404,7 +688,7 @@ class ThreatDetectorEngine:
         banner_text = (
             self._active_banner_text
             if banner_active
-            else "STATUS: MONITORING NOMINAL  |  KEYS: [S] Toggle SAHI  [Q] Quit"
+            else "STATUS: MONITORING NOMINAL  |  KEYS: [S] SAHI  [B] Non-Threats  [Q] Quit"
         )
 
         footer_overlay = annotated.copy()
@@ -545,6 +829,9 @@ class ThreatDetectorEngine:
                 if key == ord("s"):
                     new_state = self.set_sahi_enabled(not self.use_sahi)
                     logger.info("Toggled SAHI sliced inference -> %s", new_state)
+                if key == ord("b"):
+                    self.show_non_threat_boxes = not self.show_non_threat_boxes
+                    logger.info("Toggled non-threat boxes -> %s", self.show_non_threat_boxes)
         except KeyboardInterrupt:
             logger.info("Interrupted via Ctrl+C. Shutting down cleanly.")
         finally:
@@ -575,6 +862,7 @@ class ThreatDetectorEngine:
 
         self.persistence.reset()
         self.cooldown.reset()
+        self.bag_tracker.reset()
 
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
         src_fps = cap.get(cv2.CAP_PROP_FPS)
@@ -686,6 +974,16 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Disable dry-run mode and send live Telegram Bot API photo alerts.",
     )
+    parser.add_argument(
+        "--no-pose",
+        action="store_true",
+        help="Disable pose-based fallen-person / health-emergency detection.",
+    )
+    parser.add_argument(
+        "--show-all",
+        action="store_true",
+        help="Show non-threat bounding boxes (e.g., person, cell phone) in the HUD.",
+    )
     return parser.parse_args()
 
 
@@ -701,6 +999,8 @@ def main() -> None:
         cooldown_seconds=args.cooldown,
         use_sahi=args.sahi,
         dry_run_alerts=dry_run,
+        enable_pose_fall=not args.no_pose,
+        show_non_threat_boxes=args.show_all,
     )
     engine.run_live(source=source)
 
