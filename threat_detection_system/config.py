@@ -44,7 +44,7 @@ FRAME_HEIGHT: int = int(os.getenv("FRAME_HEIGHT", "720"))
 # =============================================================================
 # Inference & Temporal Filtering Settings
 # =============================================================================
-CONFIDENCE_THRESHOLD: float = float(os.getenv("CONFIDENCE_THRESHOLD", "0.35"))
+CONFIDENCE_THRESHOLD: float = float(os.getenv("CONFIDENCE_THRESHOLD", "0.25"))
 PERSISTENCE_FRAMES: int = int(os.getenv("PERSISTENCE_FRAMES", "5"))
 ALERT_COOLDOWN_SECONDS: int = int(os.getenv("ALERT_COOLDOWN_SECONDS", "30"))
 
@@ -58,8 +58,8 @@ FALL_ASPECT_RATIO_THRESHOLD: float = float(os.getenv("FALL_ASPECT_RATIO_THRESHOL
 ENABLE_UNATTENDED_BAG_DETECTION: bool = os.getenv("ENABLE_UNATTENDED_BAG_DETECTION", "true").lower() in ("1", "true", "yes")
 UNATTENDED_BAG_FRAMES: int = int(os.getenv("UNATTENDED_BAG_FRAMES", "15"))
 
-# HUD Display Filtering (hide everyday distractor boxes like cell_phone by default)
-SHOW_NON_THREAT_BOXES: bool = os.getenv("SHOW_NON_THREAT_BOXES", "false").lower() in ("1", "true", "yes")
+# HUD Display Filtering (show subtle grey boxes for person/objects so tracking is visible)
+SHOW_NON_THREAT_BOXES: bool = os.getenv("SHOW_NON_THREAT_BOXES", "true").lower() in ("1", "true", "yes")
 
 # SAHI (Slicing Aided Hyper Inference) settings for small objects in crowded scenes
 USE_SAHI: bool = os.getenv("USE_SAHI", "false").lower() in ("1", "true", "yes")
