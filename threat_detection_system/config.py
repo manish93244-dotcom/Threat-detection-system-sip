@@ -20,21 +20,39 @@ MODELS_DIR: Path = BASE_DIR / "models"
 EVIDENCE_DIR: Path = BASE_DIR / "evidence_snapshots"
 DB_PATH: Path = BASE_DIR / "incidents.db"
 
+
+def _load_dotenv(env_path: Path) -> None:
+    """Load key=value pairs from .env if present without overriding existing env vars."""
+    if not env_path.is_file():
+        return
+    try:
+        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if key and key not in os.environ:
+                os.environ[key] = val
+    except OSError:
+        pass
+
+
+_load_dotenv(BASE_DIR / ".env")
+
 CUSTOM_MODEL_PATH: Path = MODELS_DIR / "best.pt"
-<<<<<<< HEAD
-THREAT_MODEL_PATH: Path = MODELS_DIR / "threat_yoloe26s.pt"
-POSE_MODEL_PATH: Path = MODELS_DIR / "yolo26n-pose.pt"
-FALLBACK_MODEL_NAME: str = os.getenv("FALLBACK_MODEL_NAME", "yolo26n.pt")
-=======
 
 # Open-Vocabulary YOLO-World v2 (detects all 9 threats + filters eyeglasses/phones out-of-the-box)
 USE_OPEN_VOCAB: bool = os.getenv("USE_OPEN_VOCAB", "true").lower() in ("1", "true", "yes")
 OPEN_VOCAB_MODEL_NAME: str = os.getenv("OPEN_VOCAB_MODEL_NAME", "yolov8m-worldv2.pt")
+OPEN_VOCAB_BAKED_PATH: Path = MODELS_DIR / "threat_world_v2m.pt"
+THREAT_YOLOE_PATH: Path = MODELS_DIR / "threat_yoloe26s.pt"
+POSE_MODEL_PATH: Path = MODELS_DIR / "yolo26n-pose.pt"
 
 # Standard YOLO fallback (upgraded from nano to medium for much higher weapon accuracy)
 FALLBACK_MODEL_NAME: str = os.getenv("FALLBACK_MODEL_NAME", "yolo26m.pt")
 INFERENCE_IMGSZ: int = int(os.getenv("INFERENCE_IMGSZ", "640"))
->>>>>>> acd2b61626d14896774dfbadc804e2b406cdc7a9
 
 # =============================================================================
 # Video Source & Camera Zone
@@ -55,16 +73,36 @@ FRAME_HEIGHT: int = int(os.getenv("FRAME_HEIGHT", "720"))
 # =============================================================================
 # Inference & Temporal Filtering Settings
 # =============================================================================
-<<<<<<< HEAD
-CONFIDENCE_THRESHOLD: float = float(os.getenv("CONFIDENCE_THRESHOLD", "0.25"))
+CONFIDENCE_THRESHOLD: float = float(os.getenv("CONFIDENCE_THRESHOLD", "0.28"))
 PERSISTENCE_FRAMES: int = int(os.getenv("PERSISTENCE_FRAMES", "5"))
 ALERT_COOLDOWN_SECONDS: int = int(os.getenv("ALERT_COOLDOWN_SECONDS", "30"))
 
+# Per-class confidence floors (strict scissors threshold prevents glasses false alarms)
+CLASS_CONFIDENCE_THRESHOLDS: dict[str, float] = {
+    "gun": 0.28,
+    "rifle": 0.28,
+    "pistol": 0.28,
+    "knife": 0.28,
+    "scissors": 0.65,
+    "fire": 0.26,
+    "smoke": 0.28,
+    "fallen_person": 0.32,
+    "unattended_bag": 0.40,
+}
+
+# Distractor suppression & bounding-box sanity limits
+DISTRACTOR_IOU_SUPPRESSION_THRESHOLD: float = float(os.getenv("DISTRACTOR_IOU_THRESHOLD", "0.40"))
+MIN_THREAT_BOX_AREA_RATIO: float = 0.0008
+MAX_THREAT_BOX_AREA_RATIO: float = 0.75
+
 # Pose-based Fall / Health Emergency Detection (yolo26n-pose.pt)
 ENABLE_POSE_FALL_DETECTION: bool = os.getenv("ENABLE_POSE_FALL_DETECTION", "true").lower() in ("1", "true", "yes")
-POSE_CONFIDENCE_THRESHOLD: float = float(os.getenv("POSE_CONFIDENCE_THRESHOLD", "0.40"))
+POSE_CONFIDENCE_THRESHOLD: float = float(os.getenv("POSE_CONFIDENCE_THRESHOLD", "0.30"))
 FALL_TORSO_ANGLE_DEG: float = float(os.getenv("FALL_TORSO_ANGLE_DEG", "52.0"))
 FALL_ASPECT_RATIO_THRESHOLD: float = float(os.getenv("FALL_ASPECT_RATIO_THRESHOLD", "1.15"))
+
+# Flickering Flame Assist (supplements YOLO fire detection for small/webcam flames)
+ENABLE_FIRE_FLICKER_DETECTION: bool = os.getenv("ENABLE_FIRE_FLICKER_DETECTION", "true").lower() in ("1", "true", "yes")
 
 # Unattended Bag Detection (promotes stationary bags left without a nearby person)
 ENABLE_UNATTENDED_BAG_DETECTION: bool = os.getenv("ENABLE_UNATTENDED_BAG_DETECTION", "true").lower() in ("1", "true", "yes")
@@ -72,29 +110,6 @@ UNATTENDED_BAG_FRAMES: int = int(os.getenv("UNATTENDED_BAG_FRAMES", "15"))
 
 # HUD Display Filtering (show subtle grey boxes for person/objects so tracking is visible)
 SHOW_NON_THREAT_BOXES: bool = os.getenv("SHOW_NON_THREAT_BOXES", "true").lower() in ("1", "true", "yes")
-=======
-CONFIDENCE_THRESHOLD: float = float(os.getenv("CONFIDENCE_THRESHOLD", "0.50"))
-PERSISTENCE_FRAMES: int = int(os.getenv("PERSISTENCE_FRAMES", "5"))
-ALERT_COOLDOWN_SECONDS: int = int(os.getenv("ALERT_COOLDOWN_SECONDS", "30"))
-
-# Stricter per-class confidence thresholds to reduce false positives (e.g. glasses -> scissors)
-CLASS_CONFIDENCE_THRESHOLDS: dict[str, float] = {
-    "gun": 0.50,
-    "rifle": 0.50,
-    "pistol": 0.50,
-    "knife": 0.48,
-    "scissors": 0.68,
-    "fire": 0.50,
-    "smoke": 0.52,
-    "fallen_person": 0.55,
-    "unattended_bag": 0.55,
-}
-
-# Distractor suppression & bounding-box sanity limits
-DISTRACTOR_IOU_SUPPRESSION_THRESHOLD: float = float(os.getenv("DISTRACTOR_IOU_THRESHOLD", "0.40"))
-MIN_THREAT_BOX_AREA_RATIO: float = 0.0008
-MAX_THREAT_BOX_AREA_RATIO: float = 0.75
->>>>>>> acd2b61626d14896774dfbadc804e2b406cdc7a9
 
 # SAHI (Slicing Aided Hyper Inference) settings for small objects in crowded scenes
 USE_SAHI: bool = os.getenv("USE_SAHI", "false").lower() in ("1", "true", "yes")
@@ -118,6 +133,9 @@ SMTP_PORT: int = int(os.getenv("SMTP_PORT", "465"))
 SMTP_SENDER_EMAIL: str = os.getenv("SMTP_SENDER_EMAIL", "")
 SMTP_APP_PASSWORD: str = os.getenv("SMTP_APP_PASSWORD", "")
 SMTP_TIMEOUT_SECONDS: int = int(os.getenv("SMTP_TIMEOUT_SECONDS", "15"))
+
+if os.getenv("DRY_RUN_ALERTS") is None and SMTP_SENDER_EMAIL and SMTP_APP_PASSWORD:
+    DRY_RUN_ALERTS = False
 
 # Telegram Bot API settings (optional secondary channel)
 TELEGRAM_BOT_TOKEN: str = os.getenv("TELEGRAM_BOT_TOKEN", "")
@@ -145,15 +163,15 @@ DEPARTMENT_ROUTING: dict[str, str] = {
 
 DEFAULT_DEPARTMENT: str = "Central Security Command"
 
-<<<<<<< HEAD
-# Map open-vocabulary / synonym labels to canonical monitored threat names
-THREAT_LABEL_ALIASES: Dict[str, str] = {
-    "handgun": "gun",
+# Map normalized raw labels/aliases to canonical monitored threat names
+THREAT_LABEL_ALIASES: dict[str, str] = {
+    "handgun": "pistol",
     "firearm": "gun",
     "revolver": "gun",
-    "shotgun": "gun",
+    "shotgun": "rifle",
     "weapon": "gun",
     "kitchen_knife": "knife",
+    "sharp_blade": "knife",
     "dagger": "knife",
     "blade": "knife",
     "machete": "knife",
@@ -170,8 +188,10 @@ THREAT_LABEL_ALIASES: Dict[str, str] = {
     "health_emergency": "fallen_person",
     "medical_emergency": "fallen_person",
     "abandoned_bag": "unattended_bag",
+    "abandoned_backpack": "unattended_bag",
     "suspicious_bag": "unattended_bag",
-=======
+}
+
 # Canonical 9 threat classes for custom training (train_threat_model.py)
 THREAT_CLASSES: list[str] = [
     "gun",
@@ -189,20 +209,31 @@ THREAT_CLASSES: list[str] = [
 PROMPT_TO_CANONICAL_THREAT: dict[str, str] = {
     "gun": "gun",
     "firearm": "gun",
+    "revolver": "gun",
+    "weapon": "gun",
     "rifle": "rifle",
+    "shotgun": "rifle",
     "pistol": "pistol",
     "handgun": "pistol",
     "knife": "knife",
     "kitchen knife": "knife",
     "sharp blade": "knife",
+    "blade": "knife",
+    "dagger": "knife",
     "scissors": "scissors",
     "fire": "fire",
     "flames": "fire",
+    "flame": "fire",
+    "burning": "fire",
     "smoke": "smoke",
+    "thick smoke": "smoke",
     "fallen person": "fallen_person",
     "person lying on floor": "fallen_person",
+    "collapsed person": "fallen_person",
+    "medical emergency": "fallen_person",
     "unattended bag": "unattended_bag",
     "abandoned backpack": "unattended_bag",
+    "suspicious bag": "unattended_bag",
 }
 
 # Hard-negative distractor classes so everyday items are NOT misclassified as weapons
@@ -224,15 +255,15 @@ OPEN_VOCAB_DISTRACTOR_CLASSES: list[str] = [
     "laptop",
 ]
 
-# Replace each placeholder Gmail below (or set the corresponding environment variable)
-# with the real department Gmail inbox that should receive automated security alerts.
+# Primary security notification Gmail for all threat alerts (can be overridden per agency)
+DEFAULT_ALERT_RECIPIENT: str = os.getenv("ALERT_RECIPIENT_EMAIL", "manish93244@gmail.com")
+
 DEPARTMENT_EMAILS: dict[str, str] = {
-    "Police & Armed Security": os.getenv("POLICE_ALERT_EMAIL", "police.security.alerts@gmail.com"),
-    "Fire & Rescue Brigade": os.getenv("FIRE_ALERT_EMAIL", "fire.rescue.alerts@gmail.com"),
-    "Medical & Ambulance Unit": os.getenv("MEDICAL_ALERT_EMAIL", "medical.ambulance.alerts@gmail.com"),
-    "Bomb Squad & Control Room": os.getenv("BOMB_SQUAD_ALERT_EMAIL", "bombsquad.control.alerts@gmail.com"),
-    "Central Security Command": os.getenv("CENTRAL_ALERT_EMAIL", "central.security.alerts@gmail.com"),
->>>>>>> acd2b61626d14896774dfbadc804e2b406cdc7a9
+    "Police & Armed Security": os.getenv("POLICE_ALERT_EMAIL", DEFAULT_ALERT_RECIPIENT),
+    "Fire & Rescue Brigade": os.getenv("FIRE_ALERT_EMAIL", DEFAULT_ALERT_RECIPIENT),
+    "Medical & Ambulance Unit": os.getenv("MEDICAL_ALERT_EMAIL", DEFAULT_ALERT_RECIPIENT),
+    "Bomb Squad & Control Room": os.getenv("BOMB_SQUAD_ALERT_EMAIL", DEFAULT_ALERT_RECIPIENT),
+    "Central Security Command": os.getenv("CENTRAL_ALERT_EMAIL", DEFAULT_ALERT_RECIPIENT),
 }
 
 # BGR color palette for OpenCV tactical HUD bounding boxes per agency
@@ -271,15 +302,10 @@ def get_compute_device() -> str:
 def resolve_model_path() -> tuple[str, bool]:
     """
     Return (model_path_or_name, is_custom_model).
-    Priority:
-      1. models/best.pt (user-trained custom weights)
-      2. models/threat_yoloe26s.pt (preconfigured open-vocab threat detector)
-      3. FALLBACK_MODEL_NAME (default yolo26n.pt)
+    Uses models/best.pt if present; otherwise falls back to FALLBACK_MODEL_NAME.
     """
     if CUSTOM_MODEL_PATH.is_file():
         return str(CUSTOM_MODEL_PATH), True
-    if THREAT_MODEL_PATH.is_file():
-        return str(THREAT_MODEL_PATH), True
     return FALLBACK_MODEL_NAME, False
 
 

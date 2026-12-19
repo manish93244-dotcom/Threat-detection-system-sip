@@ -12,13 +12,15 @@ from __future__ import annotations
 import sqlite3
 import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import streamlit as st
 
 import config
-from alert_dispatcher import AlertDispatcher
+from alert_dispatcher import AlertDispatcher, IncidentRecord
 from detector_engine import ThreatDetectorEngine
 
 # =============================================================================
@@ -77,7 +79,7 @@ def load_incidents_df(db_path: Path = config.DB_PATH) -> pd.DataFrame:
         return pd.DataFrame(columns=columns)
 
 
-@st.cache_resource(show_spinner="Initializing YOLO threat & pose detection engines...")
+@st.cache_resource(show_spinner="Initializing YOLO threat, pose & flame detection engines...")
 def get_cached_engine(
     camera_zone: str,
     conf: float,
@@ -86,6 +88,7 @@ def get_cached_engine(
     use_sahi: bool,
     dry_run: bool,
     enable_pose_fall: bool,
+    enable_flame_assist: bool,
     show_non_threat_boxes: bool,
 ) -> ThreatDetectorEngine:
     """Cache the loaded model weights across Streamlit reruns for fast video tests."""
@@ -97,6 +100,7 @@ def get_cached_engine(
         use_sahi=use_sahi,
         dry_run_alerts=dry_run,
         enable_pose_fall=enable_pose_fall,
+        enable_flame_assist=enable_flame_assist,
         show_non_threat_boxes=show_non_threat_boxes,
     )
 
@@ -121,6 +125,10 @@ active_device = config.get_compute_device().upper()
 model_path, is_custom = config.resolve_model_path()
 if is_custom:
     model_badge = f"{Path(model_path).name} (Custom Trained)"
+elif config.USE_OPEN_VOCAB and config.OPEN_VOCAB_BAKED_PATH.is_file():
+    model_badge = f"{config.OPEN_VOCAB_BAKED_PATH.name} (Offline Open-Vocab + Pose)"
+elif config.USE_OPEN_VOCAB and config.THREAT_YOLOE_PATH.is_file():
+    model_badge = f"{config.THREAT_YOLOE_PATH.name} (Offline Open-Vocab + Pose)"
 elif config.USE_OPEN_VOCAB:
     model_badge = f"{config.OPEN_VOCAB_MODEL_NAME} (Open-Vocab 9-Class)"
 else:
@@ -299,17 +307,16 @@ with tab_video:
         )
     with cfg_col3:
         test_use_sahi = st.toggle("Enable SAHI Sliced Inference", value=bool(config.USE_SAHI))
-<<<<<<< HEAD
         test_pose_fall = st.toggle(
             "Enable Pose Fall Detection", value=bool(config.ENABLE_POSE_FALL_DETECTION)
+        )
+        test_flame_assist = st.toggle(
+            "Enable Flame Flicker Assist", value=bool(config.ENABLE_FIRE_FLICKER_DETECTION)
         )
         test_show_non_threat = st.toggle(
             "Show Non-Threat Boxes", value=bool(config.SHOW_NON_THREAT_BOXES)
         )
-        test_dry_run = st.toggle("Dry-Run Alerts (No Live Telegram)", value=bool(config.DRY_RUN_ALERTS))
-=======
         test_dry_run = st.toggle("Dry-Run Alerts (No Live Gmail/Telegram)", value=bool(config.DRY_RUN_ALERTS))
->>>>>>> acd2b61626d14896774dfbadc804e2b406cdc7a9
         test_stride = st.selectbox("Process Every Nth Frame", options=[1, 2, 3, 5], index=0)
 
     uploaded_file = st.file_uploader(
@@ -317,6 +324,12 @@ with tab_video:
         type=["mp4", "mov", "avi", "mkv"],
         help="The video is processed locally on your Mac using MPS/CPU acceleration.",
     )
+
+    # Sync dispatcher settings cleanly for this run (supports UI-entered Gmail credentials)
+    sender_email = str(st.session_state.get("smtp_sender_email", config.SMTP_SENDER_EMAIL)).strip()
+    app_password = str(st.session_state.get("smtp_app_password", config.SMTP_APP_PASSWORD)).strip()
+    recipient_email = str(st.session_state.get("alert_recipient_email", config.DEFAULT_ALERT_RECIPIENT)).strip()
+    dept_emails = {dept: (recipient_email or addr) for dept, addr in config.DEPARTMENT_EMAILS.items()}
 
     if uploaded_file is not None and st.button("Run Threat Detection on Video", type="primary"):
         progress_bar = st.progress(0, text="Preparing video file...")
@@ -337,7 +350,14 @@ with tab_video:
                     use_sahi=bool(test_use_sahi),
                     dry_run=bool(test_dry_run),
                     enable_pose_fall=bool(test_pose_fall),
+                    enable_flame_assist=bool(test_flame_assist),
                     show_non_threat_boxes=bool(test_show_non_threat),
+                )
+                engine.dispatcher = AlertDispatcher(
+                    dry_run=bool(test_dry_run),
+                    smtp_sender_email=sender_email,
+                    smtp_app_password=app_password,
+                    department_emails=dept_emails,
                 )
 
                 def _on_progress(current: int, total: int) -> None:
@@ -397,22 +417,103 @@ with tab_gmail:
         "Each verified threat automatically triggers a high-priority HTML security alert email "
         "with the annotated CCTV evidence JPEG attached and embedded inline."
     )
+
+    active_recipient = str(
+        st.session_state.get("alert_recipient_email", config.DEFAULT_ALERT_RECIPIENT)
+    ).strip() or config.DEFAULT_ALERT_RECIPIENT
+    active_sender = str(
+        st.session_state.get("smtp_sender_email", config.SMTP_SENDER_EMAIL)
+    ).strip()
+    active_password = str(
+        st.session_state.get("smtp_app_password", config.SMTP_APP_PASSWORD)
+    ).strip()
+
     routing_rows = []
     for dept, email_addr in config.DEPARTMENT_EMAILS.items():
         classes = [k for k, v in config.DEPARTMENT_ROUTING.items() if v == dept]
         routing_rows.append(
             {
                 "Department": dept,
-                "Assigned Gmail Address": email_addr,
+                "Assigned Gmail Address": active_recipient if active_recipient else email_addr,
                 "Monitored Threat Classes": ", ".join(classes) if classes else "Fallback / Unmapped",
             }
         )
     st.dataframe(pd.DataFrame(routing_rows), use_container_width=True, hide_index=True)
-    st.info(
-        f"SMTP Host: `{config.SMTP_HOST}:{config.SMTP_PORT}` (SSL) · "
-        f"Sender: `{config.SMTP_SENDER_EMAIL or 'Not set (export SMTP_SENDER_EMAIL)'}` · "
-        f"App Password: `{'Configured' if config.SMTP_APP_PASSWORD else 'Not set (export SMTP_APP_PASSWORD)'}`"
+
+    st.divider()
+    st.subheader("Live Gmail SMTP Configuration")
+    st.caption(
+        "Enter a Gmail sender account and its 16-character Google App Password (from Google Account -> Security -> App Passwords). "
+        "Saved locally to `threat_detection_system/.env` (gitignored) so both live webcam and dashboard video uploads send real emails."
     )
+    g_col1, g_col2, g_col3 = st.columns(3)
+    with g_col1:
+        cfg_sender = st.text_input(
+            "Sender Gmail (SMTP_SENDER_EMAIL)",
+            value=active_sender,
+            placeholder="your.sender@gmail.com",
+        )
+    with g_col2:
+        cfg_app_pw = st.text_input(
+            "16-Char Google App Password",
+            value=active_password,
+            type="password",
+            placeholder="xxxx xxxx xxxx xxxx",
+        )
+    with g_col3:
+        cfg_recipient = st.text_input(
+            "Notification Recipient Gmail",
+            value=active_recipient,
+        )
+
+    st.session_state["smtp_sender_email"] = cfg_sender.strip()
+    st.session_state["smtp_app_password"] = cfg_app_pw.replace(" ", "").strip()
+    st.session_state["alert_recipient_email"] = cfg_recipient.strip()
+
+    btn_col1, btn_col2 = st.columns(2)
+    with btn_col1:
+        if st.button("Save Gmail Config to .env (For Webcam & Dashboard)", use_container_width=True):
+            env_path = config.BASE_DIR / ".env"
+            env_lines = [
+                f'SMTP_SENDER_EMAIL="{st.session_state["smtp_sender_email"]}"',
+                f'SMTP_APP_PASSWORD="{st.session_state["smtp_app_password"]}"',
+                f'ALERT_RECIPIENT_EMAIL="{st.session_state["alert_recipient_email"]}"',
+                f'DRY_RUN_ALERTS="{"false" if (st.session_state["smtp_sender_email"] and st.session_state["smtp_app_password"]) else "true"}"',
+            ]
+            env_path.write_text("\n".join(env_lines) + "\n", encoding="utf-8")
+            st.success(f"Saved Gmail SMTP settings to `{env_path.name}`. Restart `detector_engine.py` / `dashboard.py` to apply globally.")
+
+    with btn_col2:
+        if st.button("Send Test Security Alert Email Now", type="primary", use_container_width=True):
+            test_dispatcher = AlertDispatcher(
+                dry_run=False,
+                smtp_sender_email=st.session_state["smtp_sender_email"],
+                smtp_app_password=st.session_state["smtp_app_password"],
+                department_emails={
+                    dept: st.session_state["alert_recipient_email"]
+                    for dept in config.DEPARTMENT_EMAILS
+                },
+            )
+            sample_frame = np.zeros((360, 640, 3), dtype=np.uint8)
+            test_record = IncidentRecord(
+                incident_id=0,
+                timestamp=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+                camera_zone=config.CAMERA_ZONE,
+                threat_type="system_test",
+                confidence=1.0,
+                department="Central Security Command",
+                snapshot_path="",
+                dispatch_status="TEST",
+                inference_mode="TEST",
+                device=active_device,
+                email_recipient=st.session_state["alert_recipient_email"],
+                email_status="DISPATCHING",
+            )
+            ok, msg = test_dispatcher.send_gmail_alert(test_record, Path(""))
+            if ok:
+                st.success(msg)
+            else:
+                st.error(msg)
 
 # =============================================================================
 # Non-Blocking Auto-Refresh Trigger

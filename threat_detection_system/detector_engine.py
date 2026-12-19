@@ -11,15 +11,12 @@ import argparse
 import logging
 import math
 import platform
+import ssl
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-<<<<<<< HEAD
-from typing import Callable, Deque, Dict, List, Optional, Sequence, Tuple, Union
-=======
->>>>>>> acd2b61626d14896774dfbadc804e2b406cdc7a9
 
 import cv2
 import numpy as np
@@ -77,6 +74,19 @@ def compute_iou(
     area_b = max(0, bx2 - bx1) * max(0, by2 - by1)
     union_area = area_a + area_b - inter_area
     return float(inter_area / union_area) if union_area > 0 else 0.0
+
+
+def _box_containment(
+    inner_box: tuple[int, int, int, int],
+    outer_box: tuple[int, int, int, int],
+) -> float:
+    """Fraction of inner_box area covered by outer_box."""
+    ix1, iy1, ix2, iy2 = inner_box
+    ox1, oy1, ox2, oy2 = outer_box
+    inter_w = max(0, min(ix2, ox2) - max(ix1, ox1))
+    inter_h = max(0, min(iy2, oy2) - max(iy1, oy1))
+    inner_area = max(1, (ix2 - ix1) * (iy2 - iy1))
+    return float((inter_w * inter_h) / inner_area)
 
 
 def map_raw_label(raw_label: str) -> tuple[str, bool]:
@@ -160,27 +170,9 @@ class PerClassCooldownTimer:
         self._last_alert_time.clear()
 
 
-def _bbox_iou(box_a: Tuple[int, int, int, int], box_b: Tuple[int, int, int, int]) -> float:
-    """Compute Intersection-over-Union between two (x1, y1, x2, y2) boxes."""
-    ax1, ay1, ax2, ay2 = box_a
-    bx1, by1, bx2, by2 = box_b
-    inter_x1 = max(ax1, bx1)
-    inter_y1 = max(ay1, by1)
-    inter_x2 = min(ax2, bx2)
-    inter_y2 = min(ay2, by2)
-    inter_w = max(0, inter_x2 - inter_x1)
-    inter_h = max(0, inter_y2 - inter_y1)
-    inter_area = inter_w * inter_h
-    if inter_area <= 0:
-        return 0.0
-    area_a = max(1, (ax2 - ax1) * (ay2 - ay1))
-    area_b = max(1, (bx2 - bx1) * (by2 - by1))
-    return inter_area / float(area_a + area_b - inter_area)
-
-
 def _bbox_proximity(
-    bag_box: Tuple[int, int, int, int],
-    person_box: Tuple[int, int, int, int],
+    bag_box: tuple[int, int, int, int],
+    person_box: tuple[int, int, int, int],
     margin_ratio: float = 0.40,
 ) -> bool:
     """Return True if a person bounding box is near or overlapping a bag bounding box."""
@@ -198,8 +190,8 @@ def _mean_visible_point(
     keypoints_xy: Sequence[Sequence[float]],
     keypoints_conf: Sequence[float],
     indices: Sequence[int],
-    min_conf: float = 0.25,
-) -> Optional[Tuple[float, float]]:
+    min_conf: float = 0.30,
+) -> tuple[float, float] | None:
     """Average (x, y) over keypoint indices meeting the visibility threshold."""
     pts = [
         (float(keypoints_xy[idx][0]), float(keypoints_xy[idx][1]))
@@ -215,16 +207,17 @@ def _mean_visible_point(
 
 
 def is_person_fallen(
-    bbox: Tuple[int, int, int, int],
+    bbox: tuple[int, int, int, int],
     keypoints_xy: Sequence[Sequence[float]],
     keypoints_conf: Sequence[float],
     torso_angle_threshold: float = config.FALL_TORSO_ANGLE_DEG,
     aspect_threshold: float = config.FALL_ASPECT_RATIO_THRESHOLD,
-) -> Tuple[bool, float]:
+) -> tuple[bool, float, bool]:
     """
     Evaluate COCO-17 pose keypoints and bounding box geometry to detect a fallen person.
-    Guards against false alarms from close-up seated/webcam upper-body framing by
-    requiring visible lower-body landmarks (hips, knees, or ankles).
+    Returns (is_fallen, confidence, has_lower_body_landmarks).
+    Requires lower-body landmarks (hips, knees, or ankles) so desk/upper-body
+    webcam shots are never misclassified as falls.
     """
     x1, y1, x2, y2 = bbox
     w = max(1, x2 - x1)
@@ -236,11 +229,15 @@ def is_person_fallen(
     hip_pt = _mean_visible_point(keypoints_xy, keypoints_conf, (11, 12))
     leg_pt = _mean_visible_point(keypoints_xy, keypoints_conf, (13, 14, 15, 16))
 
-    # Require lower-body evidence so close-up head/shoulder shots are never misread as falls
     if hip_pt is None and leg_pt is None:
-        return False, 0.0
+        return False, 0.0, False
 
-    torso_angle_deg: Optional[float] = None
+    # If legs are not visible and head sits clearly upright above shoulders, treat as seated/cropped
+    if leg_pt is None and head_pt is not None and shoulder_pt is not None:
+        if (shoulder_pt[1] - head_pt[1]) >= 0.15 * h:
+            return False, 0.0, False
+
+    torso_angle_deg: float | None = None
     if shoulder_pt is not None and hip_pt is not None:
         dx = abs(shoulder_pt[0] - hip_pt[0])
         dy = abs(shoulder_pt[1] - hip_pt[1])
@@ -248,7 +245,7 @@ def is_person_fallen(
 
     body_anchor_top = head_pt or shoulder_pt
     body_anchor_bot = leg_pt or hip_pt
-    full_body_angle_deg: Optional[float] = None
+    full_body_angle_deg: float | None = None
     if body_anchor_top is not None and body_anchor_bot is not None:
         dx = abs(body_anchor_top[0] - body_anchor_bot[0])
         dy = abs(body_anchor_top[1] - body_anchor_bot[1])
@@ -257,18 +254,88 @@ def is_person_fallen(
     if torso_angle_deg is not None and torso_angle_deg >= torso_angle_threshold:
         if aspect >= 0.95 or (full_body_angle_deg is not None and full_body_angle_deg >= torso_angle_threshold * 0.9):
             score = min(0.95, 0.65 + (torso_angle_deg - torso_angle_threshold) / 100.0)
-            return True, round(score, 3)
+            return True, round(score, 3), True
 
     if full_body_angle_deg is not None and full_body_angle_deg >= torso_angle_threshold and aspect >= aspect_threshold:
         score = min(0.92, 0.62 + (full_body_angle_deg - torso_angle_threshold) / 100.0)
-        return True, round(score, 3)
+        return True, round(score, 3), True
 
     if aspect >= max(1.35, aspect_threshold) and body_anchor_top is not None and hip_pt is not None:
-        # Head/shoulders nearly level with or below hips while horizontally elongated
         if body_anchor_top[1] >= hip_pt[1] - 0.25 * h:
-            return True, min(0.88, 0.60 + (aspect - 1.35) * 0.15)
+            return True, round(min(0.88, 0.60 + (aspect - 1.35) * 0.15), 3), True
 
-    return False, 0.0
+    return False, 0.0, True
+
+
+class FlameFlickerDetector:
+    """
+    Lightweight temporal flame detector pairing high-luminance HSV/YCrCb flame
+    color criteria with frame-to-frame flicker so static orange objects do not trigger.
+    """
+
+    def __init__(self) -> None:
+        self._prev_gray: np.ndarray | None = None
+
+    def detect(self, frame: np.ndarray) -> list[Detection]:
+        h, w = frame.shape[:2]
+        frame_area = max(1, h * w)
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        if self._prev_gray is None or self._prev_gray.shape != gray.shape:
+            self._prev_gray = gray
+            return []
+
+        motion = cv2.absdiff(gray, self._prev_gray)
+        self._prev_gray = gray
+
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        ycrcb = cv2.cvtColor(frame, cv2.COLOR_BGR2YCrCb)
+        b_ch, g_ch, r_ch = cv2.split(frame)
+        cr_ch = ycrcb[:, :, 1].astype(np.int16)
+        cb_ch = ycrcb[:, :, 2].astype(np.int16)
+
+        hue_ok = (hsv[:, :, 0] <= 28) | (hsv[:, :, 0] >= 170)
+        sat_ok = hsv[:, :, 1] >= 125
+        val_ok = hsv[:, :, 2] >= 215
+        rgb_ok = (r_ch >= 225) & (r_ch > g_ch) & (g_ch >= b_ch)
+        ycrcb_ok = (cr_ch - cb_ch) >= 24
+
+        flame_mask = (hue_ok & sat_ok & val_ok & rgb_ok & ycrcb_ok).astype(np.uint8) * 255
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        flame_mask = cv2.morphologyEx(flame_mask, cv2.MORPH_CLOSE, kernel)
+        flame_mask = cv2.dilate(flame_mask, kernel, iterations=1)
+
+        contours, _ = cv2.findContours(flame_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        detections: list[Detection] = []
+        for cnt in contours:
+            area = cv2.contourArea(cnt)
+            area_ratio = area / frame_area
+            if area_ratio < 0.0018 or area_ratio > 0.40:
+                continue
+
+            x, y, bw, bh = cv2.boundingRect(cnt)
+            roi_motion = motion[y : y + bh, x : x + bw]
+            roi_mask = flame_mask[y : y + bh, x : x + bw] > 0
+            if not np.any(roi_mask):
+                continue
+
+            flicker_ratio = float(np.mean(roi_motion[roi_mask] >= 12))
+            if flicker_ratio < 0.14:
+                continue
+
+            conf = round(min(0.86, 0.44 + flicker_ratio * 0.45 + min(0.15, area_ratio * 2.0)), 3)
+            detections.append(
+                Detection(
+                    label="fire",
+                    confidence=conf,
+                    bbox=(x, y, x + bw, y + bh),
+                    department=resolve_department("fire"),
+                    is_threat=True,
+                )
+            )
+        return detections
+
+    def reset(self) -> None:
+        self._prev_gray = None
 
 
 class UnattendedBagTracker:
@@ -278,15 +345,15 @@ class UnattendedBagTracker:
 
     def __init__(self, required_frames: int = config.UNATTENDED_BAG_FRAMES) -> None:
         self.required_frames = max(1, int(required_frames))
-        self._tracks: List[Dict[str, object]] = []
+        self._tracks: list[dict[str, object]] = []
 
     def update(
         self,
-        bag_detections: List[Detection],
-        person_boxes: List[Tuple[int, int, int, int]],
-    ) -> List[Detection]:
-        matched_indices = set()
-        promoted: List[Detection] = []
+        bag_detections: list[Detection],
+        person_boxes: list[tuple[int, int, int, int]],
+    ) -> list[Detection]:
+        matched_indices: set[int] = set()
+        promoted: list[Detection] = []
 
         for bag in bag_detections:
             best_idx = -1
@@ -294,7 +361,7 @@ class UnattendedBagTracker:
             for idx, track in enumerate(self._tracks):
                 if idx in matched_indices:
                     continue
-                iou = _bbox_iou(bag.bbox, track["bbox"])  # type: ignore[arg-type]
+                iou = compute_iou(bag.bbox, track["bbox"])  # type: ignore[arg-type]
                 if iou > best_iou:
                     best_iou = iou
                     best_idx = idx
@@ -326,7 +393,7 @@ class UnattendedBagTracker:
                     )
                 )
 
-        surviving: List[Dict[str, object]] = []
+        surviving: list[dict[str, object]] = []
         for idx, track in enumerate(self._tracks):
             if idx not in matched_indices:
                 track["missed"] = int(track["missed"]) + 1  # type: ignore[arg-type]
@@ -356,34 +423,29 @@ class ThreatDetectorEngine:
         use_open_vocab: bool = config.USE_OPEN_VOCAB,
         imgsz: int = config.INFERENCE_IMGSZ,
         dry_run_alerts: bool = config.DRY_RUN_ALERTS,
-<<<<<<< HEAD
-        model_path_override: Optional[str] = None,
-        dispatcher: Optional[AlertDispatcher] = None,
-        enable_pose_fall: bool = config.ENABLE_POSE_FALL_DETECTION,
-        enable_unattended_bag: bool = config.ENABLE_UNATTENDED_BAG_DETECTION,
-        show_non_threat_boxes: bool = config.SHOW_NON_THREAT_BOXES,
-=======
         model_path_override: str | None = None,
         dispatcher: AlertDispatcher | None = None,
->>>>>>> acd2b61626d14896774dfbadc804e2b406cdc7a9
+        enable_pose_fall: bool = config.ENABLE_POSE_FALL_DETECTION,
+        enable_flame_assist: bool = config.ENABLE_FIRE_FLICKER_DETECTION,
+        enable_unattended_bag: bool = config.ENABLE_UNATTENDED_BAG_DETECTION,
+        show_non_threat_boxes: bool = config.SHOW_NON_THREAT_BOXES,
     ) -> None:
         config.ensure_directories()
 
         self.camera_zone = camera_zone
         self.confidence_threshold = float(confidence_threshold)
         self.use_sahi = bool(use_sahi)
-<<<<<<< HEAD
-        self.enable_pose_fall = bool(enable_pose_fall)
-        self.enable_unattended_bag = bool(enable_unattended_bag)
-        self.show_non_threat_boxes = bool(show_non_threat_boxes)
-=======
         self.use_open_vocab = bool(use_open_vocab)
         self.imgsz = max(320, int(imgsz))
->>>>>>> acd2b61626d14896774dfbadc804e2b406cdc7a9
+        self.enable_pose_fall = bool(enable_pose_fall)
+        self.enable_flame_assist = bool(enable_flame_assist)
+        self.enable_unattended_bag = bool(enable_unattended_bag)
+        self.show_non_threat_boxes = bool(show_non_threat_boxes)
         self.device = config.get_compute_device()
         self.dispatcher = dispatcher or AlertDispatcher(dry_run=dry_run_alerts)
         self.persistence = TemporalPersistenceFilter(required_frames=persistence_frames)
         self.cooldown = PerClassCooldownTimer(cooldown_seconds=cooldown_seconds)
+        self.flame_detector = FlameFlickerDetector()
         self.bag_tracker = UnattendedBagTracker(required_frames=config.UNATTENDED_BAG_FRAMES)
 
         if model_path_override:
@@ -392,14 +454,11 @@ class ThreatDetectorEngine:
         else:
             self.model_path, self.is_custom_model = config.resolve_model_path()
 
-<<<<<<< HEAD
-        self.yolo_model: Optional[YOLO] = None
-        self.pose_model: Optional[YOLO] = None
-=======
         self.yolo_model: YOLO | None = None
->>>>>>> acd2b61626d14896774dfbadc804e2b406cdc7a9
+        self.pose_model: YOLO | None = None
         self.sahi_model = None
         self.is_open_vocab_active: bool = False
+        self._has_baked_open_vocab: bool = False
         self._active_banner_text: str = ""
         self._active_banner_color: tuple[int, int, int] = (45, 45, 235)
         self._banner_expiry: float = 0.0
@@ -407,25 +466,44 @@ class ThreatDetectorEngine:
         self._load_models()
 
     def _load_models(self) -> None:
-<<<<<<< HEAD
-        """Load primary threat YOLO model, optional pose fall detector, and SAHI wrapper."""
-        source_kind = "threat model" if self.is_custom_model else "fallback pretrained model"
-        logger.info("Loading %s '%s' on device '%s'...", source_kind, self.model_path, self.device)
-        try:
-=======
         """
-        3-tier model loading priority:
+        Model loading priority:
         1. Custom fine-tuned weights at models/best.pt (highest accuracy)
-        2. Open-vocabulary YOLO-World v2 with all 9 threats + hard-negative distractors
-        3. Upgraded medium YOLO fallback (yolo26m.pt / yolo11m.pt)
+        2. Pre-baked offline open-vocabulary YOLO-World v2 at models/threat_world_v2m.pt
+        3. Dynamic YOLO-World v2 (with certifi SSL context for CLIP download)
+        4. Upgraded medium YOLO fallback (yolo26m.pt / yolo11m.pt)
+        Plus optional yolo26n-pose.pt for fallen-person medical emergency detection.
         """
         if self.is_custom_model:
             logger.info("Loading custom trained model '%s' on device '%s'...", self.model_path, self.device)
->>>>>>> acd2b61626d14896774dfbadc804e2b406cdc7a9
             self.yolo_model = YOLO(self.model_path)
             self.is_open_vocab_active = False
+        elif self.use_open_vocab and (
+            config.OPEN_VOCAB_BAKED_PATH.is_file() or config.THREAT_YOLOE_PATH.is_file()
+        ):
+            baked_path = (
+                config.OPEN_VOCAB_BAKED_PATH
+                if config.OPEN_VOCAB_BAKED_PATH.is_file()
+                else config.THREAT_YOLOE_PATH
+            )
+            logger.info(
+                "Loading offline open-vocabulary threat model '%s' on device '%s'...",
+                baked_path,
+                self.device,
+            )
+            self.yolo_model = YOLO(str(baked_path))
+            self.model_path = str(baked_path)
+            self.is_open_vocab_active = True
+            self._has_baked_open_vocab = True
         elif self.use_open_vocab and YOLOWorld is not None:
             try:
+                try:
+                    import certifi
+                    ssl._create_default_https_context = lambda *a, **kw: ssl.create_default_context(
+                        cafile=certifi.where()
+                    )
+                except Exception:
+                    pass
                 vocab_classes = list(config.PROMPT_TO_CANONICAL_THREAT.keys()) + list(
                     config.OPEN_VOCAB_DISTRACTOR_CLASSES
                 )
@@ -442,9 +520,7 @@ class ThreatDetectorEngine:
                 self.is_open_vocab_active = True
             except Exception as exc:
                 logger.warning(
-                    "Open-vocabulary YOLO-World unavailable (%s). "
-                    "Tip: run 'pip install git+https://github.com/ultralytics/CLIP.git' to enable "
-                    "zero-shot gun/fire/smoke/eyeglasses filtering. Falling back to '%s'.",
+                    "Open-vocabulary YOLO-World unavailable (%s). Falling back to '%s'.",
                     exc,
                     self.model_path,
                 )
@@ -524,10 +600,6 @@ class ThreatDetectorEngine:
             self.use_sahi = False
         return self.use_sahi
 
-<<<<<<< HEAD
-    def _predict_with_mps_fallback(self, model: YOLO, frame: np.ndarray, conf: float):
-        """Run Ultralytics prediction on configured device, falling back to CPU on MPS errors."""
-=======
     def _filter_false_positives(
         self,
         raw_detections: list[Detection],
@@ -594,20 +666,13 @@ class ThreatDetectorEngine:
 
         return final_threats + non_threats
 
-    def _predict_standard_yolo(self, frame: np.ndarray) -> list[Detection]:
-        assert self.yolo_model is not None
-        # Query slightly below base threshold so distractors can participate in IoU suppression
-        query_conf = max(0.20, min(self.confidence_threshold, 0.35))
->>>>>>> acd2b61626d14896774dfbadc804e2b406cdc7a9
+    def _predict_with_mps_fallback(self, model: YOLO, frame: np.ndarray, conf: float):
+        """Run Ultralytics prediction on configured device, falling back to CPU on MPS errors."""
         try:
             return model.predict(
                 source=frame,
-<<<<<<< HEAD
                 conf=conf,
-=======
-                conf=query_conf,
                 imgsz=self.imgsz,
->>>>>>> acd2b61626d14896774dfbadc804e2b406cdc7a9
                 device=self.device,
                 verbose=False,
             )
@@ -617,20 +682,18 @@ class ThreatDetectorEngine:
                 self.device = "cpu"
                 return model.predict(
                     source=frame,
-<<<<<<< HEAD
                     conf=conf,
-=======
-                    conf=query_conf,
                     imgsz=self.imgsz,
->>>>>>> acd2b61626d14896774dfbadc804e2b406cdc7a9
                     device="cpu",
                     verbose=False,
                 )
             raise
 
-    def _predict_standard_yolo(self, frame: np.ndarray) -> List[Detection]:
+    def _predict_standard_yolo(self, frame: np.ndarray) -> list[Detection]:
         assert self.yolo_model is not None
-        results = self._predict_with_mps_fallback(self.yolo_model, frame, self.confidence_threshold)
+        # Query slightly below base threshold so distractors can participate in IoU suppression
+        query_conf = max(0.20, min(self.confidence_threshold, 0.35))
+        results = self._predict_with_mps_fallback(self.yolo_model, frame, query_conf)
 
         raw_detections: list[Detection] = []
         if not results:
@@ -702,27 +765,22 @@ class ThreatDetectorEngine:
             )
         return self._filter_false_positives(raw_detections, frame.shape)
 
-<<<<<<< HEAD
     def _predict_pose_falls(
         self, frame: np.ndarray
-    ) -> Tuple[List[Detection], List[Tuple[int, int, int, int]]]:
+    ) -> tuple[list[Detection], list[tuple[int, int, int, int]], list[tuple[int, int, int, int]]]:
         """
-        Run pose estimation to detect fallen people (health emergencies) and
-        collect person bounding boxes for unattended-bag proximity checks.
+        Run pose estimation to detect fallen people (medical emergencies) and return
+        (fall_detections, all_person_boxes, non_fallen_person_boxes).
         """
         if self.pose_model is None or not self.enable_pose_fall:
-            return [], []
+            return [], [], []
 
-        results = self._predict_with_mps_fallback(
-            self.pose_model, frame, config.POSE_CONFIDENCE_THRESHOLD
-        )
-        if not results:
-            return [], []
+        pose_conf = min(config.POSE_CONFIDENCE_THRESHOLD, self.confidence_threshold)
+        results = self._predict_with_mps_fallback(self.pose_model, frame, pose_conf)
+        if not results or results[0].boxes is None:
+            return [], [], []
 
         result = results[0]
-        if result.boxes is None:
-            return [], []
-
         kpts_xy = result.keypoints.xy.cpu().numpy() if result.keypoints is not None else None
         kpts_conf = (
             result.keypoints.conf.cpu().numpy()
@@ -730,8 +788,9 @@ class ThreatDetectorEngine:
             else None
         )
 
-        fall_detections: List[Detection] = []
-        person_boxes: List[Tuple[int, int, int, int]] = []
+        fall_detections: list[Detection] = []
+        person_boxes: list[tuple[int, int, int, int]] = []
+        upright_boxes: list[tuple[int, int, int, int]] = []
         for idx, box in enumerate(result.boxes):
             x1, y1, x2, y2 = [int(round(v)) for v in box.xyxy[0].tolist()]
             bbox = (x1, y1, x2, y2)
@@ -740,7 +799,7 @@ class ThreatDetectorEngine:
             if kpts_xy is None or kpts_conf is None or idx >= len(kpts_xy):
                 continue
 
-            fallen, fall_conf = is_person_fallen(bbox, kpts_xy[idx], kpts_conf[idx])
+            fallen, fall_conf, _ = is_person_fallen(bbox, kpts_xy[idx], kpts_conf[idx])
             if fallen:
                 det_conf = min(0.98, max(fall_conf, float(box.conf[0].item()) * fall_conf))
                 fall_detections.append(
@@ -752,44 +811,59 @@ class ThreatDetectorEngine:
                         is_threat=True,
                     )
                 )
+            else:
+                upright_boxes.append(bbox)
 
-        return fall_detections, person_boxes
+        return fall_detections, person_boxes, upright_boxes
 
     @staticmethod
-    def _deduplicate_detections(detections: List[Detection], iou_threshold: float = 0.45) -> List[Detection]:
+    def _deduplicate_detections(detections: list[Detection], iou_threshold: float = 0.45) -> list[Detection]:
         """Suppress duplicate overlapping detections of the same label, keeping highest confidence."""
         ordered = sorted(detections, key=lambda d: d.confidence, reverse=True)
-        kept: List[Detection] = []
+        kept: list[Detection] = []
         for candidate in ordered:
             if any(
-                existing.label == candidate.label and _bbox_iou(existing.bbox, candidate.bbox) >= iou_threshold
+                existing.label == candidate.label and compute_iou(existing.bbox, candidate.bbox) >= iou_threshold
                 for existing in kept
             ):
                 continue
             kept.append(candidate)
         return kept
 
-    def detect_frame(self, frame: np.ndarray) -> List[Detection]:
-        """Run threat detection (YOLO/SAHI) + pose fall detection + unattended-bag check."""
-        primary = self._predict_sahi(frame) if self.use_sahi else self._predict_standard_yolo(frame)
-        fall_detections, pose_persons = self._predict_pose_falls(frame)
+    def detect_frame(self, frame: np.ndarray) -> list[Detection]:
+        """Run primary YOLO/SAHI + pose fall detection + flame flicker + unattended-bag check."""
+        use_sahi_now = self.use_sahi and (not self.is_open_vocab_active or self._has_baked_open_vocab)
+        primary = self._predict_sahi(frame) if use_sahi_now else self._predict_standard_yolo(frame)
 
-        combined = primary + fall_detections
+        fall_detections, pose_persons, upright_boxes = self._predict_pose_falls(frame)
+
+        # Suppress low-confidence open-vocab fallen_person predictions contradicted by pose
+        filtered_primary: list[Detection] = []
+        for det in primary:
+            if (
+                det.label == "fallen_person"
+                and det.confidence < 0.65
+                and any(
+                    max(compute_iou(det.bbox, ubox), _box_containment(det.bbox, ubox)) >= 0.45
+                    for ubox in upright_boxes
+                )
+            ):
+                continue
+            filtered_primary.append(det)
+
+        combined = filtered_primary + fall_detections
+
+        if self.enable_flame_assist:
+            combined.extend(self.flame_detector.detect(frame))
+
         if self.enable_unattended_bag:
             bag_detections = [
-                d for d in primary if d.label in UnattendedBagTracker.BAG_LABELS
+                d for d in filtered_primary if d.label in UnattendedBagTracker.BAG_LABELS
             ]
-            person_boxes = pose_persons + [d.bbox for d in primary if d.label == "person"]
+            person_boxes = pose_persons + [d.bbox for d in filtered_primary if d.label == "person"]
             combined.extend(self.bag_tracker.update(bag_detections, person_boxes))
 
         return self._deduplicate_detections(combined)
-=======
-    def detect_frame(self, frame: np.ndarray) -> list[Detection]:
-        """Run either SAHI sliced inference or standard/open-vocab YOLO inference on one BGR frame."""
-        if self.use_sahi and not self.is_open_vocab_active:
-            return self._predict_sahi(frame)
-        return self._predict_standard_yolo(frame)
->>>>>>> acd2b61626d14896774dfbadc804e2b406cdc7a9
 
     def draw_tactical_hud(
         self,
@@ -1079,6 +1153,7 @@ class ThreatDetectorEngine:
 
         self.persistence.reset()
         self.cooldown.reset()
+        self.flame_detector.reset()
         self.bag_tracker.reset()
 
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
@@ -1210,6 +1285,11 @@ def parse_args() -> argparse.Namespace:
         help="Disable pose-based fallen-person / health-emergency detection.",
     )
     parser.add_argument(
+        "--no-flame-assist",
+        action="store_true",
+        help="Disable temporal flame-flicker assist for small/webcam fires.",
+    )
+    parser.add_argument(
         "--show-all",
         action="store_true",
         help="Show non-threat bounding boxes (e.g., person, cell phone) in the HUD.",
@@ -1232,7 +1312,8 @@ def main() -> None:
         imgsz=args.imgsz,
         dry_run_alerts=dry_run,
         enable_pose_fall=not args.no_pose,
-        show_non_threat_boxes=args.show_all,
+        enable_flame_assist=not args.no_flame_assist,
+        show_non_threat_boxes=args.show_all or config.SHOW_NON_THREAT_BOXES,
     )
     engine.run_live(source=source)
 
