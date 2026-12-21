@@ -9,6 +9,7 @@ and interactive test video threat detection.
 
 from __future__ import annotations
 
+import hmac
 import sqlite3
 import tempfile
 import time
@@ -20,7 +21,13 @@ import pandas as pd
 import streamlit as st
 
 import config
-from alert_dispatcher import AlertDispatcher, IncidentRecord
+from alert_dispatcher import (
+    AlertDispatcher,
+    IncidentRecord,
+    extract_photo_metadata,
+    format_live_local_timestamp,
+    to_local_timestamp_str,
+)
 from detector_engine import ThreatDetectorEngine
 
 # =============================================================================
@@ -55,6 +62,8 @@ def load_incidents_df(db_path: Path = config.DB_PATH) -> pd.DataFrame:
         "device",
         "email_recipient",
         "email_status",
+        "location_coords",
+        "maps_url",
     ]
     if not db_path.is_file():
         return pd.DataFrame(columns=columns)
@@ -65,7 +74,7 @@ def load_incidents_df(db_path: Path = config.DB_PATH) -> pd.DataFrame:
                 """
                 SELECT id, timestamp, camera_zone, threat_type, confidence,
                        department, snapshot_path, dispatch_status, inference_mode,
-                       device, email_recipient, email_status
+                       device, email_recipient, email_status, location_coords, maps_url
                 FROM incidents
                 ORDER BY id DESC;
                 """,
@@ -73,6 +82,7 @@ def load_incidents_df(db_path: Path = config.DB_PATH) -> pd.DataFrame:
             )
         if df.empty:
             return pd.DataFrame(columns=columns)
+        df["timestamp"] = df["timestamp"].map(to_local_timestamp_str)
         return df
     except sqlite3.Error as exc:
         st.error(f"Database read error: {exc}")
@@ -134,8 +144,14 @@ elif config.USE_OPEN_VOCAB:
 else:
     model_badge = f"{Path(model_path).name} (Medium Fallback)"
 gmail_configured = bool(config.SMTP_SENDER_EMAIL and config.SMTP_APP_PASSWORD)
+live_loc = config.get_live_location()
+default_zone_label = config.get_default_camera_zone()
+live_local_now = format_live_local_timestamp()
+loc_coords_txt = f" ({live_loc['coords']})" if live_loc.get("coords") else ""
 st.sidebar.caption(
     f"Compute Device: **{active_device}** | Model: **{model_badge}**\n\n"
+    f"Live Location: **{default_zone_label}{loc_coords_txt}**\n\n"
+    f"Local Time: **{live_local_now}**\n\n"
     f"Gmail SMTP: **{'CONFIGURED' if gmail_configured else 'DRY_RUN FALLBACK'}**"
 )
 
@@ -207,7 +223,7 @@ tab_incidents, tab_evidence, tab_video, tab_gmail = st.tabs(
     [
         "Incident Log & Analytics",
         "Evidence Snapshots",
-        "Upload & Analyze Test Video",
+        "Upload & Analyze Test Video / Photo",
         "Department Gmail Routing",
     ]
 )
@@ -244,6 +260,7 @@ with tab_incidents:
                     "department",
                     "email_recipient",
                     "email_status",
+                    "location_coords",
                     "inference_mode",
                     "device",
                 ]
@@ -266,37 +283,114 @@ with tab_evidence:
     if df_filtered.empty:
         st.info("No evidence snapshots available for the current filters.")
     else:
+        with st.expander("Bulk Remove False / Rumour Snapshots (Verification Required)", expanded=False):
+            option_map = {
+                f"#{int(r['id'])} · {str(r['threat_type']).upper()} ({r['confidence'] * 100:.1f}%) — {r['timestamp']}": int(r["id"])
+                for _, r in df_filtered.iterrows()
+            }
+            selected_labels = st.multiselect(
+                "Select false or rumour incidents to remove",
+                options=list(option_map.keys()),
+            )
+            also_delete_files = st.checkbox(
+                "Also delete JPEG snapshot files from disk", value=True, key="bulk_del_files"
+            )
+            bulk_code = st.text_input(
+                "Enter Verification Code to confirm removal",
+                type="password",
+                placeholder="Enter verification code",
+                key="bulk_del_code",
+            )
+            if st.button(
+                "Remove Selected False Threats",
+                type="primary",
+                disabled=not selected_labels,
+                key="bulk_del_btn",
+            ):
+                if not hmac.compare_digest(bulk_code.strip(), config.DELETE_VERIFICATION_CODE):
+                    st.error("Invalid verification code. Deletion denied.")
+                else:
+                    ids_to_remove = [option_map[lbl] for lbl in selected_labels]
+                    removed = AlertDispatcher(
+                        db_path=config.DB_PATH, evidence_dir=config.EVIDENCE_DIR
+                    ).delete_incidents(ids_to_remove, delete_snapshot=also_delete_files)
+                    st.success(f"Verified and removed {removed} false/rumour incident(s).")
+                    st.rerun()
+
         max_gallery = st.slider("Snapshots to Display", 3, 30, 9, step=3)
         subset = df_filtered.head(max_gallery)
         cols = st.columns(3)
 
         for idx, (_, row) in enumerate(subset.iterrows()):
             col = cols[idx % 3]
+            row_id = int(row["id"])
             snap_path = Path(str(row["snapshot_path"]))
+            photo_meta = extract_photo_metadata(snap_path) if snap_path.is_file() else {}
+            display_time = (
+                photo_meta.get("timestamp")
+                if photo_meta.get("timestamp_source") == "photo_exif"
+                else str(row["timestamp"])
+            )
+            display_loc = photo_meta.get("location_label") or str(row["camera_zone"])
+            coords = photo_meta.get("coords") or str(row.get("location_coords") or "")
+            maps_url = photo_meta.get("maps_url") or str(row.get("maps_url") or "")
+            loc_line = f"{display_loc} ({coords})" if coords else display_loc
+            map_md = f" · [Map]({maps_url})" if maps_url else ""
             with col:
                 if snap_path.is_file():
                     st.image(str(snap_path), use_container_width=True)
                 else:
                     st.warning(f"Snapshot file missing: {snap_path.name or 'N/A'}")
                 st.markdown(
-                    f"**#{row['id']} · {str(row['threat_type']).upper()} ({row['confidence'] * 100:.1f}%)**  \n"
+                    f"**#{row_id} · {str(row['threat_type']).upper()} ({row['confidence'] * 100:.1f}%)**  \n"
                     f"Agency: `{row['department']}`  \n"
                     f"Email: `{row['email_recipient'] or 'N/A'}` (`{row['email_status']}`)  \n"
-                    f"Zone: {row['camera_zone']} · {row['timestamp']}"
+                    f"Location: {loc_line}{map_md}  \n"
+                    f"Time: {display_time}"
                 )
 
-# --- Tab 3: Upload & Run Test Video ---
+                pending_id = st.session_state.get("confirm_delete_id")
+                if pending_id == row_id:
+                    st.warning(f"Verification required to remove snapshot #{row_id}:")
+                    entered_code = st.text_input(
+                        "Verification Code",
+                        type="password",
+                        placeholder="Enter verification code",
+                        key=f"verify_code_{row_id}",
+                        label_visibility="collapsed",
+                    )
+                    c_yes, c_no = st.columns(2)
+                    with c_yes:
+                        if st.button("Confirm Remove", key=f"confirm_del_{row_id}", type="primary", use_container_width=True):
+                            if hmac.compare_digest(entered_code.strip(), config.DELETE_VERIFICATION_CODE):
+                                AlertDispatcher(
+                                    db_path=config.DB_PATH, evidence_dir=config.EVIDENCE_DIR
+                                ).delete_incident(row_id, delete_snapshot=True)
+                                st.session_state.pop("confirm_delete_id", None)
+                                st.rerun()
+                            else:
+                                st.error("Invalid verification code.")
+                    with c_no:
+                        if st.button("Cancel", key=f"cancel_del_{row_id}", use_container_width=True):
+                            st.session_state.pop("confirm_delete_id", None)
+                            st.rerun()
+                else:
+                    if st.button("Remove False Snap", key=f"ask_del_{row_id}", use_container_width=True):
+                        st.session_state["confirm_delete_id"] = row_id
+                        st.rerun()
+
+# --- Tab 3: Upload & Run Test Video / Photo ---
 with tab_video:
-    st.subheader("Run Detection on a Test Video")
+    st.subheader("Run Detection on a Test Video or Photo")
     st.write(
-        "Upload an MP4, MOV, or AVI clip to run the full YOLO/SAHI pipeline, "
-        "apply temporal persistence and cooldown filters, dispatch Gmail security alerts, "
-        "log detections to SQLite, and preview the annotated output video."
+        "Upload an MP4/MOV/AVI clip or a JPG/PNG photo. The system extracts embedded photo "
+        "time & GPS metadata (or stamps live local time & current location), runs YOLO/SAHI + Pose + Flame "
+        "detection, logs incidents to SQLite, and dispatches Gmail security alerts."
     )
 
     cfg_col1, cfg_col2, cfg_col3 = st.columns(3)
     with cfg_col1:
-        test_zone = st.text_input("Camera Zone Label", value=config.CAMERA_ZONE)
+        test_zone = st.text_input("Camera Zone / Live Location", value=default_zone_label)
         test_conf = st.slider("Confidence Threshold", 0.10, 0.95, float(config.CONFIDENCE_THRESHOLD), 0.05)
     with cfg_col2:
         test_persistence = st.number_input(
@@ -317,12 +411,12 @@ with tab_video:
             "Show Non-Threat Boxes", value=bool(config.SHOW_NON_THREAT_BOXES)
         )
         test_dry_run = st.toggle("Dry-Run Alerts (No Live Gmail/Telegram)", value=bool(config.DRY_RUN_ALERTS))
-        test_stride = st.selectbox("Process Every Nth Frame", options=[1, 2, 3, 5], index=0)
+        test_stride = st.selectbox("Process Every Nth Frame (Video)", options=[1, 2, 3, 5], index=0)
 
     uploaded_file = st.file_uploader(
-        "Choose a test video file",
-        type=["mp4", "mov", "avi", "mkv"],
-        help="The video is processed locally on your Mac using MPS/CPU acceleration.",
+        "Choose a test video or photo file",
+        type=["mp4", "mov", "avi", "mkv", "jpg", "jpeg", "png", "webp"],
+        help="Videos and photos are processed locally on your Mac using MPS/CPU acceleration.",
     )
 
     # Sync dispatcher settings cleanly for this run (supports UI-entered Gmail credentials)
@@ -331,16 +425,15 @@ with tab_video:
     recipient_email = str(st.session_state.get("alert_recipient_email", config.DEFAULT_ALERT_RECIPIENT)).strip()
     dept_emails = {dept: (recipient_email or addr) for dept, addr in config.DEPARTMENT_EMAILS.items()}
 
-    if uploaded_file is not None and st.button("Run Threat Detection on Video", type="primary"):
-        progress_bar = st.progress(0, text="Preparing video file...")
+    if uploaded_file is not None and st.button("Run Threat Detection", type="primary"):
+        progress_bar = st.progress(0, text="Preparing uploaded media...")
         try:
             with tempfile.TemporaryDirectory() as tmp_dir:
                 tmp_path = Path(tmp_dir)
-                suffix = Path(uploaded_file.name).suffix or ".mp4"
-                input_video_path = tmp_path / f"input{suffix}"
-                output_video_path = tmp_path / "annotated_output.mp4"
-
-                input_video_path.write_bytes(uploaded_file.getbuffer())
+                suffix = (Path(uploaded_file.name).suffix or ".mp4").lower()
+                is_image = suffix in {".jpg", ".jpeg", ".png", ".webp"}
+                input_media_path = tmp_path / f"input{suffix}"
+                input_media_path.write_bytes(uploaded_file.getbuffer())
 
                 engine = get_cached_engine(
                     camera_zone=test_zone,
@@ -353,6 +446,7 @@ with tab_video:
                     enable_flame_assist=bool(test_flame_assist),
                     show_non_threat_boxes=bool(test_show_non_threat),
                 )
+                engine.camera_zone = test_zone.strip() or default_zone_label
                 engine.dispatcher = AlertDispatcher(
                     dry_run=bool(test_dry_run),
                     smtp_sender_email=sender_email,
@@ -360,34 +454,66 @@ with tab_video:
                     department_emails=dept_emails,
                 )
 
-                def _on_progress(current: int, total: int) -> None:
-                    pct = int(min(100, (current / max(1, total)) * 100))
-                    progress_bar.progress(pct, text=f"Analyzing frame {current:,} / {total:,}...")
-
-                summary = engine.process_video_file(
-                    input_path=input_video_path,
-                    output_path=output_video_path,
-                    progress_callback=_on_progress,
-                    frame_stride=int(test_stride),
-                )
-                progress_bar.progress(100, text="Analysis complete.")
-
-                alerts = summary["alerts_triggered"]
-                st.success(
-                    f"Processed {summary['processed_frames']} frames at {summary['avg_fps']} FPS "
-                    f"({summary['inference_mode']} on {summary['device']}). "
-                    f"Alerts triggered: {len(alerts)}."
-                )
-
-                if output_video_path.is_file():
-                    output_bytes = output_video_path.read_bytes()
-                    st.video(output_bytes)
-                    st.download_button(
-                        label="Download Annotated Video (MP4)",
-                        data=output_bytes,
-                        file_name=f"annotated_{Path(uploaded_file.name).stem}.mp4",
-                        mime="video/mp4",
+                if is_image:
+                    output_image_path = tmp_path / "annotated_output.jpg"
+                    progress_bar.progress(30, text="Extracting photo time/GPS & detecting threats...")
+                    summary = engine.process_image_file(
+                        input_path=input_media_path,
+                        output_path=output_image_path,
                     )
+                    progress_bar.progress(100, text="Photo analysis complete.")
+                    alerts = summary["alerts_triggered"]
+                    coords_note = f" ({summary['coords']})" if summary.get("coords") else ""
+                    st.success(
+                        f"Analyzed photo ({summary['inference_mode']} on {summary['device']}). "
+                        f"Location: {summary['location']}{coords_note} · "
+                        f"Time ({summary['timestamp_source']}): {summary['timestamp']} · "
+                        f"Alerts triggered: {len(alerts)}."
+                    )
+                    if summary.get("maps_url"):
+                        st.markdown(f"[Open Detected Location in Google Maps]({summary['maps_url']})")
+
+                    if output_image_path.is_file():
+                        img_bytes = output_image_path.read_bytes()
+                        st.image(img_bytes, use_container_width=True)
+                        st.download_button(
+                            label="Download Annotated Photo (JPEG)",
+                            data=img_bytes,
+                            file_name=f"annotated_{Path(uploaded_file.name).stem}.jpg",
+                            mime="image/jpeg",
+                        )
+                else:
+                    output_video_path = tmp_path / "annotated_output.mp4"
+
+                    def _on_progress(current: int, total: int) -> None:
+                        pct = int(min(100, (current / max(1, total)) * 100))
+                        progress_bar.progress(pct, text=f"Analyzing frame {current:,} / {total:,}...")
+
+                    summary = engine.process_video_file(
+                        input_path=input_media_path,
+                        output_path=output_video_path,
+                        progress_callback=_on_progress,
+                        frame_stride=int(test_stride),
+                    )
+                    progress_bar.progress(100, text="Video analysis complete.")
+
+                    alerts = summary["alerts_triggered"]
+                    st.success(
+                        f"Processed {summary['processed_frames']} frames at {summary['avg_fps']} FPS "
+                        f"({summary['inference_mode']} on {summary['device']}). "
+                        f"Location: {engine.camera_zone} · Time: {format_live_local_timestamp()} · "
+                        f"Alerts triggered: {len(alerts)}."
+                    )
+
+                    if output_video_path.is_file():
+                        output_bytes = output_video_path.read_bytes()
+                        st.video(output_bytes)
+                        st.download_button(
+                            label="Download Annotated Video (MP4)",
+                            data=output_bytes,
+                            file_name=f"annotated_{Path(uploaded_file.name).stem}.mp4",
+                            mime="video/mp4",
+                        )
 
                 if alerts:
                     st.subheader("Alerts Dispatched During This Run")
@@ -397,6 +523,8 @@ with tab_video:
                             "Threat": a.threat_type,
                             "Confidence": f"{a.confidence * 100:.1f}%",
                             "Department": a.department,
+                            "Location": f"{a.camera_zone} ({a.location_coords})" if a.location_coords else a.camera_zone,
+                            "Local Time": a.timestamp,
                             "Gmail Recipient": a.email_recipient,
                             "Email Status": a.email_status,
                             "Snapshot": a.snapshot_path,
@@ -405,10 +533,10 @@ with tab_video:
                     ]
                     st.dataframe(pd.DataFrame(alert_rows), use_container_width=True, hide_index=True)
                 else:
-                    st.info("No monitored threats met the persistence threshold in this video.")
+                    st.info("No monitored threats met the persistence threshold in this upload.")
 
         except Exception as exc:
-            st.error(f"Video analysis failed: {exc}")
+            st.error(f"Media analysis failed: {exc}")
 
 # --- Tab 4: Department Gmail Routing Directory ---
 with tab_gmail:
@@ -497,8 +625,8 @@ with tab_gmail:
             sample_frame = np.zeros((360, 640, 3), dtype=np.uint8)
             test_record = IncidentRecord(
                 incident_id=0,
-                timestamp=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
-                camera_zone=config.CAMERA_ZONE,
+                timestamp=format_live_local_timestamp(),
+                camera_zone=default_zone_label,
                 threat_type="system_test",
                 confidence=1.0,
                 department="Central Security Command",
@@ -508,6 +636,8 @@ with tab_gmail:
                 device=active_device,
                 email_recipient=st.session_state["alert_recipient_email"],
                 email_status="DISPATCHING",
+                location_coords=live_loc.get("coords", ""),
+                maps_url=live_loc.get("maps_url", ""),
             )
             ok, msg = test_dispatcher.send_gmail_alert(test_record, Path(""))
             if ok:

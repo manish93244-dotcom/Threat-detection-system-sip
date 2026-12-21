@@ -31,6 +31,8 @@ import config
 from alert_dispatcher import (
     AlertDispatcher,
     IncidentRecord,
+    extract_photo_metadata,
+    format_live_local_timestamp,
     is_monitored_threat,
     normalize_threat_label,
     resolve_department,
@@ -293,11 +295,11 @@ class FlameFlickerDetector:
         cr_ch = ycrcb[:, :, 1].astype(np.int16)
         cb_ch = ycrcb[:, :, 2].astype(np.int16)
 
-        hue_ok = (hsv[:, :, 0] <= 28) | (hsv[:, :, 0] >= 170)
-        sat_ok = hsv[:, :, 1] >= 125
-        val_ok = hsv[:, :, 2] >= 215
-        rgb_ok = (r_ch >= 225) & (r_ch > g_ch) & (g_ch >= b_ch)
-        ycrcb_ok = (cr_ch - cb_ch) >= 24
+        hue_ok = (hsv[:, :, 0] <= 26) | (hsv[:, :, 0] >= 170)
+        sat_ok = hsv[:, :, 1] >= 135
+        val_ok = hsv[:, :, 2] >= 225
+        rgb_ok = (r_ch >= 230) & (r_ch > g_ch) & (g_ch >= b_ch)
+        ycrcb_ok = (cr_ch - cb_ch) >= 34
 
         flame_mask = (hue_ok & sat_ok & val_ok & rgb_ok & ycrcb_ok).astype(np.uint8) * 255
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
@@ -309,17 +311,22 @@ class FlameFlickerDetector:
         for cnt in contours:
             area = cv2.contourArea(cnt)
             area_ratio = area / frame_area
-            if area_ratio < 0.0018 or area_ratio > 0.40:
+            if area_ratio < 0.0018 or area_ratio > 0.18:
                 continue
 
             x, y, bw, bh = cv2.boundingRect(cnt)
             roi_motion = motion[y : y + bh, x : x + bw]
+            roi_val = hsv[y : y + bh, x : x + bw, 2]
             roi_mask = flame_mask[y : y + bh, x : x + bw] > 0
             if not np.any(roi_mask):
                 continue
 
-            flicker_ratio = float(np.mean(roi_motion[roi_mask] >= 12))
-            if flicker_ratio < 0.14:
+            # Require self-luminous flame peak (V >= 245) to reject lit wooden doors/walls
+            if float(np.percentile(roi_val[roi_mask], 90)) < 245.0:
+                continue
+
+            flicker_ratio = float(np.mean(roi_motion[roi_mask] >= 20))
+            if flicker_ratio < 0.18:
                 continue
 
             conf = round(min(0.86, 0.44 + flicker_ratio * 0.45 + min(0.15, area_ratio * 2.0)), 3)
@@ -415,7 +422,7 @@ class ThreatDetectorEngine:
 
     def __init__(
         self,
-        camera_zone: str = config.CAMERA_ZONE,
+        camera_zone: str | None = None,
         confidence_threshold: float = config.CONFIDENCE_THRESHOLD,
         persistence_frames: int = config.PERSISTENCE_FRAMES,
         cooldown_seconds: float = config.ALERT_COOLDOWN_SECONDS,
@@ -432,7 +439,12 @@ class ThreatDetectorEngine:
     ) -> None:
         config.ensure_directories()
 
-        self.camera_zone = camera_zone
+        self.location_info = config.get_live_location()
+        self.camera_zone = (
+            camera_zone.strip()
+            if camera_zone and camera_zone.strip() and camera_zone.strip().upper() != "AUTO"
+            else config.get_default_camera_zone()
+        )
         self.confidence_threshold = float(confidence_threshold)
         self.use_sahi = bool(use_sahi)
         self.use_open_vocab = bool(use_open_vocab)
@@ -871,6 +883,8 @@ class ThreatDetectorEngine:
         detections: list[Detection],
         fps: float,
         now_monotonic: float | None = None,
+        timestamp_text: str | None = None,
+        location_text: str | None = None,
     ) -> np.ndarray:
         """Render clean tactical bounding boxes, telemetry header, and alert status banner."""
         annotated = frame.copy()
@@ -946,26 +960,39 @@ class ThreatDetectorEngine:
         if self.pose_model is not None and self.enable_pose_fall:
             mode_str = f"{mode_str}+POSE"
         device_str = self.device.upper()
-        left_info = f"ZONE: {self.camera_zone}"
-        right_info = f"DEV: {device_str}  |  MODE: {mode_str}  |  FPS: {fps:5.1f}"
+        loc_display = location_text or self.camera_zone
+        time_display = timestamp_text or format_live_local_timestamp()
+        right_info = f"DEV: {device_str} | {mode_str} | FPS: {fps:4.1f}"
+        (rw, _), _ = cv2.getTextSize(right_info, cv2.FONT_HERSHEY_SIMPLEX, 0.50, 1)
+
+        left_info = f"LOC: {loc_display} | {time_display}"
+        max_left_w = max(160, width - rw - 40)
+        while len(left_info) > 20:
+            (lw, _), _ = cv2.getTextSize(left_info, cv2.FONT_HERSHEY_SIMPLEX, 0.50, 1)
+            if lw <= max_left_w:
+                break
+            if len(loc_display) > 12:
+                loc_display = loc_display[: max(8, len(loc_display) - 4)].rstrip() + "..."
+                left_info = f"LOC: {loc_display} | {time_display}"
+            else:
+                left_info = left_info[:-4] + "..."
 
         cv2.putText(
             annotated,
             left_info,
             (14, 28),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.60,
+            0.50,
             (240, 245, 250),
             1,
             cv2.LINE_AA,
         )
-        (rw, _), _ = cv2.getTextSize(right_info, cv2.FONT_HERSHEY_SIMPLEX, 0.56, 1)
         cv2.putText(
             annotated,
             right_info,
             (max(14, width - rw - 14), 28),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.56,
+            0.50,
             (130, 225, 175) if self.device == "mps" else (220, 230, 240),
             1,
             cv2.LINE_AA,
@@ -1003,15 +1030,23 @@ class ThreatDetectorEngine:
         frame: np.ndarray,
         fps: float = 0.0,
         async_telegram: bool = True,
+        timestamp_override: str | None = None,
+        location_override: str | None = None,
+        location_coords: str = "",
+        maps_url: str = "",
     ) -> tuple[np.ndarray, list[Detection], list[IncidentRecord]]:
         """
         Full per-frame pipeline:
         1. Run detection (YOLO or SAHI)
         2. Update temporal persistence filter for monitored threats
-        3. Draw tactical HUD overlay
+        3. Draw tactical HUD overlay with live local time and location
         4. Trigger multi-department alerts for confirmed threats outside cooldown
         """
         now = time.monotonic()
+        live_ts = timestamp_override or format_live_local_timestamp()
+        eff_location = location_override or self.camera_zone
+        eff_coords = location_coords or self.location_info.get("coords", "")
+        eff_maps = maps_url or self.location_info.get("maps_url", "")
         detections = self.detect_frame(frame)
 
         # Aggregate highest confidence per monitored threat class in this frame
@@ -1023,7 +1058,14 @@ class ThreatDetectorEngine:
                     frame_threats[det.label] = det.confidence
 
         self.persistence.update(frame_threats)
-        annotated = self.draw_tactical_hud(frame, detections, fps=fps, now_monotonic=now)
+        annotated = self.draw_tactical_hud(
+            frame,
+            detections,
+            fps=fps,
+            now_monotonic=now,
+            timestamp_text=live_ts,
+            location_text=eff_location,
+        )
 
         dispatched_records: list[IncidentRecord] = []
         mode_str = "SAHI" if self.use_sahi else "YOLO"
@@ -1042,7 +1084,12 @@ class ThreatDetectorEngine:
 
                 # Re-render banner onto the evidence snapshot so saved evidence shows alert context
                 snapshot_frame = self.draw_tactical_hud(
-                    frame, detections, fps=fps, now_monotonic=now
+                    frame,
+                    detections,
+                    fps=fps,
+                    now_monotonic=now,
+                    timestamp_text=live_ts,
+                    location_text=eff_location,
                 )
                 annotated = snapshot_frame
 
@@ -1050,10 +1097,13 @@ class ThreatDetectorEngine:
                     annotated_frame=snapshot_frame,
                     threat_type=threat_label,
                     confidence=max_conf,
-                    camera_zone=self.camera_zone,
+                    camera_zone=eff_location,
                     inference_mode=mode_str,
                     device=self.device,
                     async_delivery=async_telegram,
+                    captured_timestamp=live_ts,
+                    location_coords=eff_coords,
+                    maps_url=eff_maps,
                 )
                 dispatched_records.append(record)
 
@@ -1222,6 +1272,64 @@ class ThreatDetectorEngine:
             "inference_mode": "SAHI" if self.use_sahi else "YOLO",
         }
 
+    def process_image_file(
+        self,
+        input_path: str | Path,
+        output_path: str | Path,
+        prefer_photo_metadata: bool = True,
+    ) -> dict[str, object]:
+        """
+        Analyze an uploaded/local photo, extract embedded EXIF capture time and GPS
+        location (falling back to live local time & live geolocation), stamp them
+        onto the annotated image, and dispatch alerts for detected threats.
+        """
+        in_path = Path(input_path)
+        out_path = Path(output_path)
+        if not in_path.is_file():
+            raise FileNotFoundError(f"Input photo not found: {in_path}")
+
+        frame = cv2.imread(str(in_path))
+        if frame is None:
+            raise RuntimeError(f"Failed to decode image file: {in_path}")
+
+        meta = extract_photo_metadata(in_path) if prefer_photo_metadata else {}
+        capture_ts = meta.get("timestamp") or format_live_local_timestamp()
+        loc_label = meta.get("location_label") or self.camera_zone
+        coords = meta.get("coords") or self.location_info.get("coords", "")
+        maps_url = meta.get("maps_url") or self.location_info.get("maps_url", "")
+
+        orig_required = self.persistence.required_frames
+        self.persistence.reset()
+        self.cooldown.reset()
+        self.persistence.required_frames = 1
+        try:
+            annotated, detections, alerts = self.process_frame(
+                frame,
+                fps=0.0,
+                async_telegram=False,
+                timestamp_override=capture_ts,
+                location_override=loc_label,
+                location_coords=coords,
+                maps_url=maps_url,
+            )
+        finally:
+            self.persistence.required_frames = orig_required
+            self.persistence.reset()
+
+        cv2.imwrite(str(out_path), annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+        return {
+            "detections": detections,
+            "alerts_triggered": alerts,
+            "output_path": str(out_path),
+            "timestamp": capture_ts,
+            "timestamp_source": meta.get("timestamp_source", "live"),
+            "location": loc_label,
+            "coords": coords,
+            "maps_url": maps_url,
+            "device": self.device.upper(),
+            "inference_mode": "SAHI" if self.use_sahi else "YOLO",
+        }
+
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
@@ -1234,8 +1342,8 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--zone",
-        default=config.CAMERA_ZONE,
-        help="Human-readable camera zone name for HUD and SQLite logging.",
+        default=None,
+        help="Camera zone/location override (defaults to auto-detected live location).",
     )
     parser.add_argument(
         "--conf",

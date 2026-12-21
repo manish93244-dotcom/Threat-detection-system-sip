@@ -49,6 +49,126 @@ class IncidentRecord:
     device: str
     email_recipient: str = ""
     email_status: str = "DRY_RUN"
+    location_coords: str = ""
+    maps_url: str = ""
+
+
+def format_live_local_timestamp(dt: datetime | None = None) -> str:
+    """Format a timezone-aware live local timestamp, e.g. '2026-12-19 18:10:00 IST (+05:30)'."""
+    local_dt = (dt.astimezone() if dt is not None else datetime.now().astimezone())
+    offset = local_dt.strftime("%z")
+    offset_fmt = f"{offset[:3]}:{offset[3:]}" if len(offset) == 5 else offset
+    tz_abbr = local_dt.tzname() or "LOCAL"
+    return f"{local_dt.strftime('%Y-%m-%d %H:%M:%S')} {tz_abbr} ({offset_fmt})"
+
+
+def to_local_timestamp_str(ts_str: str) -> str:
+    """Convert a stored UTC timestamp string into local time; pass through if already local."""
+    raw = str(ts_str or "").strip()
+    if not raw:
+        return format_live_local_timestamp()
+    if raw.endswith(" UTC"):
+        try:
+            utc_dt = datetime.strptime(raw[:-4], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+            return format_live_local_timestamp(utc_dt)
+        except ValueError:
+            return raw
+    return raw
+
+
+def _dms_to_decimal(dms: Any, ref: str) -> float | None:
+    """Convert EXIF GPS DMS rational tuple to signed decimal degrees."""
+    try:
+        vals = [float(x) for x in dms]
+        if len(vals) != 3:
+            return None
+        deg = vals[0] + vals[1] / 60.0 + vals[2] / 3600.0
+        if str(ref).strip().upper() in ("S", "W"):
+            deg = -deg
+        return round(deg, 6)
+    except Exception:
+        return None
+
+
+def _decimal_to_dms(deg: float) -> tuple[Any, Any, Any]:
+    from PIL import TiffImagePlugin
+
+    abs_deg = abs(float(deg))
+    d = int(abs_deg)
+    m_float = (abs_deg - d) * 60.0
+    m = int(m_float)
+    s = round((m_float - m) * 60.0, 3)
+    return (
+        TiffImagePlugin.IFDRational(d, 1),
+        TiffImagePlugin.IFDRational(m, 1),
+        TiffImagePlugin.IFDRational(int(round(s * 1000)), 1000),
+    )
+
+
+def extract_photo_metadata(image_path: Path) -> dict[str, str]:
+    """
+    Extract embedded capture timestamp (EXIF DateTimeOriginal/DateTime or file mtime)
+    and embedded GPS coordinates/description from a photo file.
+    """
+    meta = {
+        "timestamp": "",
+        "timestamp_source": "live",
+        "location_label": "",
+        "coords": "",
+        "maps_url": "",
+    }
+    if not image_path or not image_path.is_file():
+        return meta
+
+    try:
+        from PIL import ExifTags, Image
+
+        with Image.open(image_path) as img:
+            exif = img.getexif()
+            if exif:
+                raw_dt = (
+                    exif.get(0x9003)  # DateTimeOriginal
+                    or exif.get(0x9004)  # DateTimeDigitized
+                    or exif.get(0x0132)  # DateTime
+                )
+                if raw_dt:
+                    dt_str = str(raw_dt).strip()
+                    try:
+                        parsed = datetime.strptime(dt_str, "%Y:%m:%d %H:%M:%S").astimezone()
+                        meta["timestamp"] = format_live_local_timestamp(parsed)
+                        meta["timestamp_source"] = "photo_exif"
+                    except ValueError:
+                        meta["timestamp"] = dt_str
+                        meta["timestamp_source"] = "photo_exif"
+
+                desc = str(exif.get(0x010E, "")).strip()  # ImageDescription
+                if desc and "LOC:" in desc:
+                    loc_part = desc.split("LOC:", 1)[1].split("|", 1)[0].strip()
+                    if loc_part:
+                        meta["location_label"] = loc_part
+
+                try:
+                    gps_ifd = exif.get_ifd(ExifTags.IFD.GPSInfo)
+                except Exception:
+                    gps_ifd = None
+                if gps_ifd:
+                    lat_val = _dms_to_decimal(gps_ifd.get(2), str(gps_ifd.get(1, "N")))
+                    lon_val = _dms_to_decimal(gps_ifd.get(4), str(gps_ifd.get(3, "E")))
+                    if lat_val is not None and lon_val is not None:
+                        meta["coords"] = f"{lat_val}, {lon_val}"
+                        meta["maps_url"] = f"https://maps.google.com/?q={lat_val},{lon_val}"
+    except Exception:
+        pass
+
+    if not meta["timestamp"]:
+        try:
+            mtime_dt = datetime.fromtimestamp(image_path.stat().st_mtime).astimezone()
+            meta["timestamp"] = format_live_local_timestamp(mtime_dt)
+            meta["timestamp_source"] = "file_mtime"
+        except OSError:
+            pass
+
+    return meta
 
 
 def normalize_threat_label(label: str) -> str:
@@ -148,7 +268,9 @@ class AlertDispatcher:
                         inference_mode TEXT NOT NULL DEFAULT 'YOLO',
                         device TEXT NOT NULL DEFAULT 'CPU',
                         email_recipient TEXT NOT NULL DEFAULT '',
-                        email_status TEXT NOT NULL DEFAULT 'DRY_RUN'
+                        email_status TEXT NOT NULL DEFAULT 'DRY_RUN',
+                        location_coords TEXT NOT NULL DEFAULT '',
+                        maps_url TEXT NOT NULL DEFAULT ''
                     );
                     """
                 )
@@ -164,6 +286,14 @@ class AlertDispatcher:
                 if "email_status" not in existing_cols:
                     conn.execute(
                         "ALTER TABLE incidents ADD COLUMN email_status TEXT NOT NULL DEFAULT 'DRY_RUN';"
+                    )
+                if "location_coords" not in existing_cols:
+                    conn.execute(
+                        "ALTER TABLE incidents ADD COLUMN location_coords TEXT NOT NULL DEFAULT '';"
+                    )
+                if "maps_url" not in existing_cols:
+                    conn.execute(
+                        "ALTER TABLE incidents ADD COLUMN maps_url TEXT NOT NULL DEFAULT '';"
                     )
 
                 conn.execute(
@@ -186,8 +316,10 @@ class AlertDispatcher:
         threat_type: str,
         camera_zone: str,
         timestamp_dt: datetime,
+        lat: str = "",
+        lon: str = "",
     ) -> Path:
-        """Save an annotated JPEG snapshot into evidence_snapshots/."""
+        """Save an annotated JPEG snapshot into evidence_snapshots/ with live EXIF time & GPS."""
         self.evidence_dir.mkdir(parents=True, exist_ok=True)
         safe_zone = re.sub(r"[^a-zA-Z0-9_-]+", "_", camera_zone).strip("_") or "zone"
         safe_threat = normalize_threat_label(threat_type) or "threat"
@@ -198,6 +330,34 @@ class AlertDispatcher:
         success = cv2.imwrite(str(output_path), annotated_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
         if not success:
             raise IOError(f"OpenCV failed to write evidence snapshot to {output_path}")
+
+        # Embed EXIF DateTimeOriginal, location description, and GPS coordinates into the JPEG
+        try:
+            from PIL import ExifTags, Image
+
+            with Image.open(output_path) as pil_img:
+                exif = pil_img.getexif()
+                exif_dt = timestamp_dt.strftime("%Y:%m:%d %H:%M:%S")
+                exif[0x9003] = exif_dt  # DateTimeOriginal
+                exif[0x9004] = exif_dt  # DateTimeDigitized
+                exif[0x0132] = exif_dt  # DateTime
+                exif[0x010E] = f"LOC: {camera_zone} | TIME: {format_live_local_timestamp(timestamp_dt)}"
+                if lat and lon:
+                    try:
+                        lat_f = float(lat)
+                        lon_f = float(lon)
+                        exif[ExifTags.IFD.GPSInfo] = {
+                            1: "N" if lat_f >= 0 else "S",
+                            2: _decimal_to_dms(lat_f),
+                            3: "E" if lon_f >= 0 else "W",
+                            4: _decimal_to_dms(lon_f),
+                        }
+                    except ValueError:
+                        pass
+                pil_img.save(output_path, format="JPEG", quality=90, exif=exif.tobytes())
+        except Exception as exc:
+            logger.debug("Could not embed EXIF metadata into snapshot: %s", exc)
+
         return output_path
 
     def _insert_incident(
@@ -213,6 +373,8 @@ class AlertDispatcher:
         device: str,
         email_recipient: str,
         email_status: str,
+        location_coords: str = "",
+        maps_url: str = "",
     ) -> int:
         with self._db_lock:
             with self._connect() as conn:
@@ -221,8 +383,8 @@ class AlertDispatcher:
                     INSERT INTO incidents (
                         timestamp, camera_zone, threat_type, confidence,
                         department, snapshot_path, dispatch_status, inference_mode,
-                        device, email_recipient, email_status
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                        device, email_recipient, email_status, location_coords, maps_url
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                     """,
                     (
                         timestamp,
@@ -236,6 +398,8 @@ class AlertDispatcher:
                         device.upper(),
                         email_recipient,
                         email_status,
+                        location_coords,
+                        maps_url,
                     ),
                 )
                 conn.commit()
@@ -283,6 +447,13 @@ class AlertDispatcher:
         msg["X-Priority"] = "1"
         msg["Importance"] = "High"
 
+        location_line = (
+            f"{record.camera_zone} ({record.location_coords})"
+            if record.location_coords
+            else record.camera_zone
+        )
+        maps_plain = f"Map Coordinates   : {record.maps_url}\n" if record.maps_url else ""
+
         plain_body = (
             f"AUTOMATED PUBLIC-SPACE SECURITY ALERT — INCIDENT #{record.incident_id}\n"
             f"====================================================================\n"
@@ -290,8 +461,9 @@ class AlertDispatcher:
             f"Routed Department : {record.department}\n"
             f"Detected Threat   : {threat_display}\n"
             f"Confidence Score  : {conf_pct}\n"
-            f"Camera Zone       : {record.camera_zone}\n"
-            f"Timestamp (UTC)   : {record.timestamp}\n"
+            f"Live Location     : {location_line}\n"
+            f"{maps_plain}"
+            f"Local Time        : {record.timestamp}\n"
             f"Detection Engine  : {record.inference_mode} on {record.device}\n"
             f"Evidence File     : {snapshot_path.name if snapshot_path.name else 'Unavailable'}\n"
             f"====================================================================\n\n"
@@ -305,9 +477,20 @@ class AlertDispatcher:
         e_dept = html.escape(record.department)
         e_threat = html.escape(threat_display)
         e_conf = html.escape(conf_pct)
-        e_zone = html.escape(record.camera_zone)
+        e_zone = html.escape(location_line)
         e_time = html.escape(record.timestamp)
         e_engine = html.escape(f"{record.inference_mode} on {record.device}")
+        maps_row_html = (
+            f"""
+          <tr>
+            <td style="padding:8px 12px;border-bottom:1px solid #e2e8f0;color:#64748b;">Map Pin</td>
+            <td style="padding:8px 12px;border-bottom:1px solid #e2e8f0;">
+              <a href="{html.escape(record.maps_url)}" style="color:#2563eb;font-weight:600;">Open Live Location in Google Maps</a>
+            </td>
+          </tr>"""
+            if record.maps_url
+            else ""
+        )
 
         image_bytes = b""
         if snapshot_path and snapshot_path.is_file():
@@ -358,11 +541,12 @@ class AlertDispatcher:
             <td style="padding:8px 12px;border-bottom:1px solid #e2e8f0;font-weight:600;color:#b91c1c;">{e_threat} ({e_conf})</td>
           </tr>
           <tr>
-            <td style="padding:8px 12px;border-bottom:1px solid #e2e8f0;color:#64748b;">Camera Zone</td>
+            <td style="padding:8px 12px;border-bottom:1px solid #e2e8f0;color:#64748b;">Live Location</td>
             <td style="padding:8px 12px;border-bottom:1px solid #e2e8f0;font-weight:600;color:#0f172a;">{e_zone}</td>
           </tr>
+          {maps_row_html}
           <tr>
-            <td style="padding:8px 12px;border-bottom:1px solid #e2e8f0;color:#64748b;">Timestamp (UTC)</td>
+            <td style="padding:8px 12px;border-bottom:1px solid #e2e8f0;color:#64748b;">Local Time</td>
             <td style="padding:8px 12px;border-bottom:1px solid #e2e8f0;font-family:monospace;color:#0f172a;">{e_time}</td>
           </tr>
           <tr>
@@ -436,14 +620,16 @@ class AlertDispatcher:
             return False, f"Gmail SMTP error: {exc}"
 
     def _format_telegram_caption(self, record: IncidentRecord) -> str:
+        loc = f"{record.camera_zone} ({record.location_coords})" if record.location_coords else record.camera_zone
+        maps_line = f"\n<b>Map:</b> {html.escape(record.maps_url)}" if record.maps_url else ""
         return (
             f"<b>THREAT ALERT #{record.incident_id}</b>\n"
             f"<b>Agency:</b> {html.escape(record.department)}\n"
             f"<b>Email Routed:</b> {html.escape(record.email_recipient or 'N/A')}\n"
             f"<b>Threat:</b> {html.escape(record.threat_type.upper())} ({record.confidence * 100:.1f}%)\n"
-            f"<b>Zone:</b> {html.escape(record.camera_zone)}\n"
+            f"<b>Location:</b> {html.escape(loc)}{maps_line}\n"
             f"<b>Engine:</b> {html.escape(record.inference_mode)} on {html.escape(record.device)}\n"
-            f"<b>Time:</b> {html.escape(record.timestamp)}"
+            f"<b>Local Time:</b> {html.escape(record.timestamp)}"
         )
 
     def _print_terminal_alert(
@@ -453,17 +639,24 @@ class AlertDispatcher:
         telegram_note: str = "",
     ) -> None:
         divider = "=" * 74
+        loc_display = (
+            f"{record.camera_zone} ({record.location_coords})"
+            if record.location_coords
+            else record.camera_zone
+        )
         lines = [
             f"\n{divider}",
             f"[SECURITY ALERT #{record.incident_id}] EMAIL: {record.email_status} | TELEGRAM: {record.dispatch_status}",
             f"  Target Department : {record.department}",
             f"  Department Gmail  : {record.email_recipient or 'Not configured'}",
             f"  Detected Threat   : {record.threat_type.upper()} ({record.confidence * 100:.1f}%)",
-            f"  Camera Zone       : {record.camera_zone}",
+            f"  Live Location     : {loc_display}",
             f"  Inference / Device: {record.inference_mode} / {record.device}",
-            f"  Timestamp (UTC)   : {record.timestamp}",
+            f"  Local Time        : {record.timestamp}",
             f"  Evidence Snapshot : {record.snapshot_path}",
         ]
+        if record.maps_url:
+            lines.append(f"  Google Maps       : {record.maps_url}")
         if email_note:
             lines.append(f"  Email Delivery    : {email_note}")
         if telegram_note:
@@ -510,24 +703,37 @@ class AlertDispatcher:
         device: str = "CPU",
         async_delivery: bool = True,
         async_telegram: bool | None = None,
+        captured_timestamp: str | None = None,
+        location_coords: str = "",
+        maps_url: str = "",
     ) -> IncidentRecord:
         """
-        Persist an incident to SQLite, save its annotated snapshot, and dispatch
-        agency-routed security alerts via Gmail SMTP (and optionally Telegram) or dry-run.
+        Persist an incident to SQLite, save its annotated snapshot with EXIF time & GPS,
+        and dispatch agency-routed security alerts via Gmail SMTP (and optionally Telegram).
         """
         use_async = async_delivery if async_telegram is None else async_telegram
         normalized_threat = normalize_threat_label(threat_type)
         department = resolve_department(normalized_threat)
         email_recipient = resolve_department_email(department, self.department_emails)
-        now_utc = datetime.now(timezone.utc)
-        timestamp_str = now_utc.strftime("%Y-%m-%d %H:%M:%S UTC")
+        now_local = datetime.now().astimezone()
+        timestamp_str = captured_timestamp.strip() if captured_timestamp else format_live_local_timestamp(now_local)
+
+        loc_info = config.get_live_location()
+        eff_coords = location_coords or loc_info.get("coords", "")
+        eff_maps = maps_url or loc_info.get("maps_url", "")
+        lat_val = loc_info.get("lat", "")
+        lon_val = loc_info.get("lon", "")
+        if eff_coords and "," in eff_coords:
+            lat_val, lon_val = [x.strip() for x in eff_coords.split(",", 1)]
 
         try:
             snapshot_path = self.save_snapshot(
                 annotated_frame=annotated_frame,
                 threat_type=normalized_threat,
                 camera_zone=camera_zone,
-                timestamp_dt=now_utc,
+                timestamp_dt=now_local,
+                lat=lat_val,
+                lon=lon_val,
             )
             snapshot_str = str(snapshot_path)
         except Exception as exc:
@@ -565,6 +771,8 @@ class AlertDispatcher:
             device=device,
             email_recipient=email_recipient,
             email_status=initial_email_status,
+            location_coords=eff_coords,
+            maps_url=eff_maps,
         )
 
         record = IncidentRecord(
@@ -580,6 +788,8 @@ class AlertDispatcher:
             device=device.upper(),
             email_recipient=email_recipient,
             email_status=initial_email_status,
+            location_coords=eff_coords,
+            maps_url=eff_maps,
         )
 
         if email_dry_run and telegram_dry_run:
@@ -633,6 +843,8 @@ class AlertDispatcher:
                 device=record.device,
                 email_recipient=record.email_recipient,
                 email_status=final_email_status,
+                location_coords=record.location_coords,
+                maps_url=record.maps_url,
             )
             self._print_terminal_alert(updated_record, email_note=email_note, telegram_note=tg_note)
 
@@ -656,6 +868,8 @@ class AlertDispatcher:
             device=record.device,
             email_recipient=record.email_recipient,
             email_status=statuses[1] or initial_email_status,
+            location_coords=record.location_coords,
+            maps_url=record.maps_url,
         )
 
     def get_incident_statuses(self, incident_id: int) -> tuple[str | None, str | None]:
@@ -677,7 +891,7 @@ class AlertDispatcher:
                     """
                     SELECT id, timestamp, camera_zone, threat_type, confidence,
                            department, snapshot_path, dispatch_status, inference_mode,
-                           device, email_recipient, email_status
+                           device, email_recipient, email_status, location_coords, maps_url
                     FROM incidents
                     ORDER BY id DESC
                     LIMIT ?;
@@ -685,6 +899,52 @@ class AlertDispatcher:
                     (int(limit),),
                 ).fetchall()
                 return [dict(row) for row in rows]
+
+    def _safe_remove_snapshot(self, snapshot_path_str: str) -> None:
+        """Delete a snapshot JPEG only if it resides inside self.evidence_dir."""
+        if not snapshot_path_str:
+            return
+        try:
+            snap = Path(snapshot_path_str).resolve()
+            ev_root = self.evidence_dir.resolve()
+            if snap.is_file() and (snap.parent == ev_root or ev_root in snap.parents):
+                snap.unlink()
+        except OSError as exc:
+            logger.warning("Could not delete snapshot '%s': %s", snapshot_path_str, exc)
+
+    def delete_incident(self, incident_id: int, delete_snapshot: bool = True) -> bool:
+        """Remove a single false/rumour incident from SQLite and optionally delete its snapshot."""
+        return self.delete_incidents([incident_id], delete_snapshot=delete_snapshot) > 0
+
+    def delete_incidents(self, incident_ids: list[int], delete_snapshot: bool = True) -> int:
+        """Remove multiple false/rumour incidents from SQLite and optionally delete their snapshots."""
+        clean_ids = sorted({int(i) for i in incident_ids})
+        if not clean_ids:
+            return 0
+
+        placeholders = ",".join("?" for _ in clean_ids)
+        snapshot_paths: list[str] = []
+        deleted_count = 0
+        with self._db_lock:
+            with self._connect() as conn:
+                if delete_snapshot:
+                    rows = conn.execute(
+                        f"SELECT snapshot_path FROM incidents WHERE id IN ({placeholders});",
+                        clean_ids,
+                    ).fetchall()
+                    snapshot_paths = [str(r["snapshot_path"]) for r in rows if r["snapshot_path"]]
+
+                cursor = conn.execute(
+                    f"DELETE FROM incidents WHERE id IN ({placeholders});",
+                    clean_ids,
+                )
+                deleted_count = int(cursor.rowcount)
+                conn.commit()
+
+        if delete_snapshot:
+            for sp in snapshot_paths:
+                self._safe_remove_snapshot(sp)
+        return deleted_count
 
 
 if __name__ == "__main__":

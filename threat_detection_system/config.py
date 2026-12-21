@@ -67,6 +67,7 @@ def _parse_camera_source(raw: str) -> int | str:
 # 0 = default macOS webcam; can also be an RTSP URL or path to a local video file
 CAMERA_SOURCE: int | str = _parse_camera_source(os.getenv("CAMERA_SOURCE", "0"))
 CAMERA_ZONE: str = os.getenv("CAMERA_ZONE", "Main Plaza - Gate North")
+AUTO_DETECT_LOCATION: bool = os.getenv("AUTO_DETECT_LOCATION", "true").lower() in ("1", "true", "yes")
 FRAME_WIDTH: int = int(os.getenv("FRAME_WIDTH", "1280"))
 FRAME_HEIGHT: int = int(os.getenv("FRAME_HEIGHT", "720"))
 
@@ -110,6 +111,9 @@ UNATTENDED_BAG_FRAMES: int = int(os.getenv("UNATTENDED_BAG_FRAMES", "15"))
 
 # HUD Display Filtering (show subtle grey boxes for person/objects so tracking is visible)
 SHOW_NON_THREAT_BOXES: bool = os.getenv("SHOW_NON_THREAT_BOXES", "true").lower() in ("1", "true", "yes")
+
+# One-step verification PIN required before deleting false/rumour snapshots in dashboard.py
+DELETE_VERIFICATION_CODE: str = os.getenv("DELETE_VERIFICATION_CODE", "2609").strip()
 
 # SAHI (Slicing Aided Hyper Inference) settings for small objects in crowded scenes
 USE_SAHI: bool = os.getenv("USE_SAHI", "false").lower() in ("1", "true", "yes")
@@ -313,3 +317,104 @@ def ensure_directories() -> None:
     """Ensure required local runtime directories exist."""
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
     EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
+
+
+_CACHED_LIVE_LOCATION: dict[str, str] | None = None
+
+
+def get_live_location(force_refresh: bool = False) -> dict[str, str]:
+    """
+    Resolve the host's current real-world location (city, region, country, lat/lon,
+    and Google Maps URL) via HTTPS/HTTP IP geolocation, cached across calls.
+    Falls back cleanly to CAMERA_ZONE if offline.
+    """
+    global _CACHED_LIVE_LOCATION
+    if _CACHED_LIVE_LOCATION is not None and not force_refresh:
+        return dict(_CACHED_LIVE_LOCATION)
+
+    fallback = {
+        "label": CAMERA_ZONE,
+        "coords": "",
+        "lat": "",
+        "lon": "",
+        "maps_url": "",
+        "timezone": "",
+        "source": "config",
+    }
+    if not AUTO_DETECT_LOCATION:
+        _CACHED_LIVE_LOCATION = fallback
+        return dict(fallback)
+
+    try:
+        import requests
+
+        try:
+            resp = requests.get("https://ipinfo.io/json", timeout=2.5)
+            if resp.ok:
+                data = resp.json()
+                parts = [str(data.get(k, "")).strip() for k in ("city", "region", "country")]
+                label = ", ".join(p for p in parts if p)
+                loc_str = str(data.get("loc", "")).strip()
+                lat, lon = ("", "")
+                if "," in loc_str:
+                    lat, lon = [x.strip() for x in loc_str.split(",", 1)]
+                if label or (lat and lon):
+                    info = {
+                        "label": label or CAMERA_ZONE,
+                        "coords": f"{lat}, {lon}" if lat and lon else "",
+                        "lat": lat,
+                        "lon": lon,
+                        "maps_url": f"https://maps.google.com/?q={lat},{lon}" if lat and lon else "",
+                        "timezone": str(data.get("timezone", "")).strip(),
+                        "source": "ipinfo",
+                    }
+                    _CACHED_LIVE_LOCATION = info
+                    return dict(info)
+        except Exception:
+            pass
+
+        try:
+            resp = requests.get(
+                "http://ip-api.com/json/?fields=status,city,regionName,countryCode,lat,lon,timezone",
+                timeout=2.5,
+            )
+            if resp.ok:
+                data = resp.json()
+                if data.get("status") == "success":
+                    parts = [str(data.get(k, "")).strip() for k in ("city", "regionName", "countryCode")]
+                    label = ", ".join(p for p in parts if p)
+                    lat = str(data.get("lat", "")).strip()
+                    lon = str(data.get("lon", "")).strip()
+                    info = {
+                        "label": label or CAMERA_ZONE,
+                        "coords": f"{lat}, {lon}" if lat and lon else "",
+                        "lat": lat,
+                        "lon": lon,
+                        "maps_url": f"https://maps.google.com/?q={lat},{lon}" if lat and lon else "",
+                        "timezone": str(data.get("timezone", "")).strip(),
+                        "source": "ip-api",
+                    }
+                    _CACHED_LIVE_LOCATION = info
+                    return dict(info)
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+    _CACHED_LIVE_LOCATION = fallback
+    return dict(fallback)
+
+
+def get_default_camera_zone() -> str:
+    """
+    Return the effective camera location label: respects explicit CAMERA_ZONE env
+    overrides, otherwise uses the live auto-detected location.
+    """
+    raw_env = os.getenv("CAMERA_ZONE", "").strip()
+    if raw_env and raw_env.upper() != "AUTO" and raw_env != "Main Plaza - Gate North":
+        return raw_env
+    if AUTO_DETECT_LOCATION:
+        loc = get_live_location()
+        if loc.get("label"):
+            return loc["label"]
+    return CAMERA_ZONE
