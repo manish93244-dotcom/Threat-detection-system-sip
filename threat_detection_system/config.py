@@ -88,6 +88,7 @@ CLASS_CONFIDENCE_THRESHOLDS: dict[str, float] = {
     "fire": 0.26,
     "smoke": 0.28,
     "fallen_person": 0.32,
+    "unhealthy_person": 0.32,
     "unattended_bag": 0.40,
 }
 
@@ -96,11 +97,14 @@ DISTRACTOR_IOU_SUPPRESSION_THRESHOLD: float = float(os.getenv("DISTRACTOR_IOU_TH
 MIN_THREAT_BOX_AREA_RATIO: float = 0.0008
 MAX_THREAT_BOX_AREA_RATIO: float = 0.75
 
-# Pose-based Fall / Health Emergency Detection (yolo26n-pose.pt)
+# Pose-based Fall & Unhealthy / Medical-Distress Detection (yolo26n-pose.pt)
 ENABLE_POSE_FALL_DETECTION: bool = os.getenv("ENABLE_POSE_FALL_DETECTION", "true").lower() in ("1", "true", "yes")
+ENABLE_UNHEALTHY_PERSON_DETECTION: bool = os.getenv("ENABLE_UNHEALTHY_PERSON_DETECTION", "true").lower() in ("1", "true", "yes")
 POSE_CONFIDENCE_THRESHOLD: float = float(os.getenv("POSE_CONFIDENCE_THRESHOLD", "0.30"))
-FALL_TORSO_ANGLE_DEG: float = float(os.getenv("FALL_TORSO_ANGLE_DEG", "52.0"))
-FALL_ASPECT_RATIO_THRESHOLD: float = float(os.getenv("FALL_ASPECT_RATIO_THRESHOLD", "1.15"))
+FALL_TORSO_ANGLE_DEG: float = float(os.getenv("FALL_TORSO_ANGLE_DEG", "50.0"))
+FALL_ASPECT_RATIO_THRESHOLD: float = float(os.getenv("FALL_ASPECT_RATIO_THRESHOLD", "1.12"))
+UNHEALTHY_TORSO_SLUMP_DEG: float = float(os.getenv("UNHEALTHY_TORSO_SLUMP_DEG", "35.0"))
+UNHEALTHY_PERSISTENCE_FRAMES: int = int(os.getenv("UNHEALTHY_PERSISTENCE_FRAMES", "8"))
 
 # Flickering Flame Assist (supplements YOLO fire detection for small/webcam flames)
 ENABLE_FIRE_FLICKER_DETECTION: bool = os.getenv("ENABLE_FIRE_FLICKER_DETECTION", "true").lower() in ("1", "true", "yes")
@@ -141,6 +145,11 @@ SMTP_TIMEOUT_SECONDS: int = int(os.getenv("SMTP_TIMEOUT_SECONDS", "15"))
 if os.getenv("DRY_RUN_ALERTS") is None and SMTP_SENDER_EMAIL and SMTP_APP_PASSWORD:
     DRY_RUN_ALERTS = False
 
+# Local system audible alert settings for live webcam threat confirmations
+ENABLE_ALERT_SOUND: bool = os.getenv("ENABLE_ALERT_SOUND", "true").lower() in ("1", "true", "yes")
+ALERT_SOUND_COOLDOWN_SECONDS: float = float(os.getenv("ALERT_SOUND_COOLDOWN_SECONDS", "3.5"))
+ALERT_SOUND_PATH: Path = BASE_DIR / "assets" / "threat_alert_chime.wav"
+
 # Telegram Bot API settings (optional secondary channel)
 TELEGRAM_BOT_TOKEN: str = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID: str = os.getenv("TELEGRAM_CHAT_ID", "")
@@ -161,6 +170,7 @@ DEPARTMENT_ROUTING: dict[str, str] = {
     "smoke": "Fire & Rescue Brigade",
     # Medical Emergencies
     "fallen_person": "Medical & Ambulance Unit",
+    "unhealthy_person": "Medical & Ambulance Unit",
     # Explosive & Suspicious Object Threats
     "unattended_bag": "Bomb Squad & Control Room",
 }
@@ -191,6 +201,14 @@ THREAT_LABEL_ALIASES: dict[str, str] = {
     "collapsed_person": "fallen_person",
     "health_emergency": "fallen_person",
     "medical_emergency": "fallen_person",
+    "unhealthy_person": "unhealthy_person",
+    "unhealthy": "unhealthy_person",
+    "sick_person": "unhealthy_person",
+    "injured_person": "unhealthy_person",
+    "fainting_person": "unhealthy_person",
+    "person_in_distress": "unhealthy_person",
+    "slumped_person": "unhealthy_person",
+    "chest_pain": "unhealthy_person",
     "abandoned_bag": "unattended_bag",
     "abandoned_backpack": "unattended_bag",
     "suspicious_bag": "unattended_bag",
@@ -206,6 +224,7 @@ THREAT_CLASSES: list[str] = [
     "fire",
     "smoke",
     "fallen_person",
+    "unhealthy_person",
     "unattended_bag",
 ]
 
@@ -235,6 +254,11 @@ PROMPT_TO_CANONICAL_THREAT: dict[str, str] = {
     "person lying on floor": "fallen_person",
     "collapsed person": "fallen_person",
     "medical emergency": "fallen_person",
+    "unhealthy person": "unhealthy_person",
+    "sick person": "unhealthy_person",
+    "injured person": "unhealthy_person",
+    "person clutching chest": "unhealthy_person",
+    "person fainting": "unhealthy_person",
     "unattended bag": "unattended_bag",
     "abandoned backpack": "unattended_bag",
     "suspicious bag": "unattended_bag",

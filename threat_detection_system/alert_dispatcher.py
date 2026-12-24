@@ -10,11 +10,18 @@ from __future__ import annotations
 import argparse
 import html
 import logging
+import math
+import platform
 import re
+import shutil
 import smtplib
 import sqlite3
 import ssl
+import struct
+import subprocess
 import threading
+import time
+import wave
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.message import EmailMessage
@@ -31,6 +38,120 @@ import config
 logger = logging.getLogger(__name__)
 
 _EMAIL_REGEX = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
+_SOUND_LOCK = threading.Lock()
+_LAST_SOUND_MONOTONIC: float = 0.0
+
+
+def ensure_alert_sound_file(sound_path: Path | None = None) -> Path:
+    """
+    Create a crisp, non-harsh multi-tone tactical alert chime WAV if it does not yet exist.
+    Returns the path to the WAV file.
+    """
+    target = Path(sound_path) if sound_path is not None else config.ALERT_SOUND_PATH
+    if target.is_file() and target.stat().st_size > 1024:
+        return target
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    sample_rate = 22050
+    # 4-note security alert motif (Hz, duration_sec)
+    notes = [(880.0, 0.14), (1174.66, 0.14), (880.0, 0.14), (1318.51, 0.24)]
+    gap_samples = int(0.03 * sample_rate)
+    frames = bytearray()
+
+    for freq, dur in notes:
+        n_samples = int(dur * sample_rate)
+        attack = max(1, int(0.015 * sample_rate))
+        release = max(1, int(0.04 * sample_rate))
+        for i in range(n_samples):
+            env = 1.0
+            if i < attack:
+                env = i / float(attack)
+            elif i > n_samples - release:
+                env = max(0.0, (n_samples - i) / float(release))
+            # Blend fundamental + gentle 2nd harmonic for clear speaker playback
+            t = i / float(sample_rate)
+            sample_val = 0.42 * env * (
+                0.78 * math.sin(2.0 * math.pi * freq * t)
+                + 0.22 * math.sin(2.0 * math.pi * (freq * 1.5) * t)
+            )
+            pcm = max(-32767, min(32767, int(sample_val * 32767)))
+            frames.extend(struct.pack("<h", pcm))
+        frames.extend(b"\x00\x00" * gap_samples)
+
+    with wave.open(str(target), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(bytes(frames))
+
+    return target
+
+
+def play_threat_alert_sound(
+    force: bool = False,
+    cooldown_seconds: float | None = None,
+    blocking: bool = False,
+) -> tuple[bool, str]:
+    """
+    Play a non-blocking system alert sound when a live threat is confirmed.
+    Respects ALERT_SOUND_COOLDOWN_SECONDS so repeated frames do not stack audio.
+    """
+    global _LAST_SOUND_MONOTONIC
+    cooldown = config.ALERT_SOUND_COOLDOWN_SECONDS if cooldown_seconds is None else float(cooldown_seconds)
+    now = time.monotonic()
+
+    with _SOUND_LOCK:
+        if not force and (now - _LAST_SOUND_MONOTONIC) < max(0.0, cooldown):
+            return False, "Audio cooldown active"
+        _LAST_SOUND_MONOTONIC = now
+
+    try:
+        wav_path = ensure_alert_sound_file()
+    except Exception as exc:
+        wav_path = None
+        logger.warning("Could not prepare alert chime WAV (%s).", exc)
+
+    sys_name = platform.system()
+    try:
+        if sys_name == "Darwin":
+            afplay = shutil.which("afplay") or ("/usr/bin/afplay" if Path("/usr/bin/afplay").is_file() else "")
+            sound_arg = str(wav_path) if wav_path is not None else "/System/Library/Sounds/Ping.aiff"
+            if afplay and Path(sound_arg).is_file():
+                cmd = [afplay, "-v", "0.80", sound_arg]
+                if blocking:
+                    subprocess.run(cmd, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                else:
+                    subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return True, f"Played alert chime via macOS afplay ({Path(sound_arg).name})"
+
+        elif sys_name == "Windows" and wav_path is not None:
+            import winsound  # type: ignore[import-not-found]
+
+            flags = winsound.SND_FILENAME | (0 if blocking else winsound.SND_ASYNC)
+            winsound.PlaySound(str(wav_path), flags)
+            return True, f"Played alert chime via winsound ({wav_path.name})"
+
+        elif wav_path is not None:
+            for player in ("paplay", "aplay", "ffplay"):
+                player_bin = shutil.which(player)
+                if player_bin:
+                    cmd = (
+                        [player_bin, "-nodisp", "-autoexit", str(wav_path)]
+                        if player == "ffplay"
+                        else [player_bin, str(wav_path)]
+                    )
+                    if blocking:
+                        subprocess.run(cmd, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    else:
+                        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    return True, f"Played alert chime via {player}"
+
+        # Terminal bell fallback
+        print("\a", end="", flush=True)
+        return True, "Triggered terminal bell alert fallback"
+    except Exception as exc:
+        logger.warning("Failed to play alert sound: %s", exc)
+        return False, f"Sound playback error: {exc}"
 
 
 @dataclass(frozen=True)
