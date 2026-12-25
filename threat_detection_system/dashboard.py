@@ -23,12 +23,11 @@ from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 
+import config
 import cv2
 import numpy as np
 import pandas as pd
 import streamlit as st
-
-import config
 from alert_dispatcher import (
     AlertDispatcher,
     IncidentRecord,
